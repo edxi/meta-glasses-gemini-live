@@ -1,0 +1,622 @@
+package com.metagemini.live.ui
+
+import android.app.Activity
+import android.app.Application
+import android.graphics.Bitmap
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.meta.wearable.dat.camera.types.VideoQuality
+import com.meta.wearable.dat.core.types.RegistrationState
+import com.meta.wearable.dat.mockdevice.api.camera.CameraFacing
+import com.metagemini.live.audio.AudioRouteState
+import com.metagemini.live.audio.BluetoothAudioRouter
+import com.metagemini.live.audio.VoiceAudioEngine
+import com.metagemini.live.data.SettingsRepository
+import com.metagemini.live.gemini.GeminiConnectionState
+import com.metagemini.live.gemini.GeminiLiveClient
+import com.metagemini.live.gemini.GeminiLiveConfig
+import com.metagemini.live.gemini.GeminiLiveProtocol
+import com.metagemini.live.gemini.GeminiServerEvent
+import com.metagemini.live.gemini.GeminiStreamStats
+import com.metagemini.live.gemini.GeminiToolCall
+import com.metagemini.live.glasses.GlassesSessionManager
+import com.metagemini.live.glasses.GlassesStreamSnapshot
+import com.metagemini.live.glasses.MockDeviceUiState
+import com.metagemini.live.glasses.MockGlassesController
+import com.metagemini.live.voice.HandsFreeTriggerState
+import com.metagemini.live.voice.HandsFreeVoiceTrigger
+import com.metagemini.live.voice.VoiceInvocationCoordinator
+import com.metagemini.live.voice.VoiceInvocationStatus
+import com.metagemini.live.voice.VoiceTriggerAction
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.util.concurrent.atomic.AtomicLong
+
+data class LiveUiState(
+    val config: GeminiLiveConfig = GeminiLiveConfig(),
+    val glasses: GlassesStreamSnapshot = GlassesStreamSnapshot(),
+    val mockDevice: MockDeviceUiState = MockDeviceUiState(),
+    val geminiState: GeminiConnectionState = GeminiConnectionState.DISCONNECTED,
+    val geminiError: String? = null,
+    val geminiStats: GeminiStreamStats = GeminiStreamStats(),
+    val audioRoute: AudioRouteState = AudioRouteState(),
+    val voiceStandby: HandsFreeTriggerState = HandsFreeTriggerState(),
+    val voiceInvocation: VoiceInvocationStatus = VoiceInvocationStatus(),
+    val isAudioRunning: Boolean = false,
+    val isMicMuted: Boolean = false,
+    val micLevel: Float = 0f,
+    val isModelSpeaking: Boolean = false,
+    val isVideoToGeminiEnabled: Boolean = true,
+    val videoQuality: VideoQuality = VideoQuality.HIGH,
+    val glassesStreamFps: Int = SettingsRepository.DEFAULT_GLASSES_STREAM_FPS,
+    val transcript: List<TranscriptEntry> = emptyList(),
+    val bannerMessage: String? = null,
+) {
+    val isSessionActive: Boolean
+        get() = geminiState == GeminiConnectionState.CONNECTING ||
+            geminiState == GeminiConnectionState.CONFIGURING ||
+            geminiState == GeminiConnectionState.READY ||
+            glasses.isStreaming ||
+            isAudioRunning
+}
+
+class MainViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val settingsRepository = SettingsRepository(application)
+    private val bluetoothAudioRouter = BluetoothAudioRouter(application)
+    private val mockController = MockGlassesController(application)
+
+    private val nextEntryId = AtomicLong(1L)
+
+    private lateinit var voiceEngine: VoiceAudioEngine
+    private lateinit var geminiClient: GeminiLiveClient
+    private lateinit var glassesManager: GlassesSessionManager
+    private lateinit var handsFreeTrigger: HandsFreeVoiceTrigger
+
+    private val _uiState = MutableStateFlow(
+        LiveUiState(
+            config = settingsRepository.loadConfig(),
+            videoQuality = settingsRepository.loadGlassesVideoQuality(),
+            glassesStreamFps = settingsRepository.loadGlassesStreamFps(),
+        ),
+    )
+    val uiState: StateFlow<LiveUiState> = _uiState.asStateFlow()
+
+    val previewBitmap: StateFlow<Bitmap?>
+        get() = glassesManager.previewBitmap
+
+    init {
+        voiceEngine = VoiceAudioEngine(
+            onMicPcm16kChunk = { pcm16k ->
+                if (::geminiClient.isInitialized && geminiClient.isReady) {
+                    geminiClient.sendAudioChunk(pcm16k)
+                }
+            },
+        )
+
+        geminiClient = GeminiLiveClient(
+            onAudioOutputPcm24k = { pcm24k ->
+                voiceEngine.enqueuePlaybackPcm24k(pcm24k)
+            },
+            onInterrupted = {
+                voiceEngine.flushPlayback()
+            },
+        )
+
+        glassesManager = GlassesSessionManager(
+            onGeminiFrameJpeg = { jpegBytes ->
+                if (geminiClient.isReady) {
+                    geminiClient.sendVideoFrameJpeg(jpegBytes)
+                }
+            },
+        )
+
+        handsFreeTrigger = HandsFreeVoiceTrigger(
+            context = application,
+            onCommandMatched = { action -> handleHandsFreeVoiceAction(action) },
+        )
+
+        applyConfigToManagers(_uiState.value.config)
+        wireMetaVoiceInvocations()
+        observeFlows()
+    }
+
+    private fun wireMetaVoiceInvocations() {
+        VoiceInvocationCoordinator.ensureStreamStarted()
+        VoiceInvocationCoordinator.onLaunchAppRequested = {
+            withContext(Dispatchers.Main) {
+                val state = _uiState.value
+                if (state.config.apiKey.isBlank()) {
+                    _uiState.update {
+                        it.copy(bannerMessage = "Voice launch received — add your Gemini API key in Settings first.")
+                    }
+                    Result.failure(IllegalStateException("Add your Gemini API key in Settings first."))
+                } else {
+                    appendSystemNote("Triggered by Meta glasses voice command (\"Hey Meta\").")
+                    if (!state.isSessionActive) {
+                        startLiveSession()
+                    }
+                    Result.success("Starting Gemini Live capture.")
+                }
+            }
+        }
+    }
+
+    private fun handleHandsFreeVoiceAction(action: VoiceTriggerAction) {
+        when (action) {
+            VoiceTriggerAction.START_LIVE_CAPTURE -> {
+                if (!_uiState.value.isSessionActive) {
+                    appendSystemNote("Hands-free voice trigger heard — starting live capture.")
+                    // Brief delay so SpeechRecognizer fully releases Android audio capture
+                    viewModelScope.launch {
+                        delay(200L)
+                        startLiveSession()
+                    }
+                }
+            }
+
+            VoiceTriggerAction.CAPTURE_HIGH_RES_PHOTO -> {
+                if (_uiState.value.glasses.isStreaming) {
+                    captureAndAskAboutView()
+                }
+            }
+
+            VoiceTriggerAction.STOP_LIVE_CAPTURE -> {
+                if (_uiState.value.isSessionActive) {
+                    stopLiveSession()
+                }
+            }
+        }
+    }
+
+    private fun observeFlows() {
+        viewModelScope.launch {
+            glassesManager.snapshot.collect { snap ->
+                _uiState.update { it.copy(glasses = snap) }
+            }
+        }
+        viewModelScope.launch {
+            mockController.state.collect { mock ->
+                _uiState.update { it.copy(mockDevice = mock) }
+            }
+        }
+        viewModelScope.launch {
+            VoiceInvocationCoordinator.status.collect { inv ->
+                _uiState.update { it.copy(voiceInvocation = inv) }
+            }
+        }
+        viewModelScope.launch {
+            handsFreeTrigger.state.collect { triggerState ->
+                _uiState.update { it.copy(voiceStandby = triggerState) }
+            }
+        }
+        viewModelScope.launch {
+            geminiClient.connectionState.collect { state ->
+                _uiState.update { it.copy(geminiState = state) }
+                if (state == GeminiConnectionState.READY) {
+                    appendSystemNote("Connected to Gemini Live (${_uiState.value.config.model}). Start speaking!")
+                }
+            }
+        }
+        viewModelScope.launch {
+            geminiClient.lastError.collect { err ->
+                _uiState.update { it.copy(geminiError = err) }
+            }
+        }
+        viewModelScope.launch {
+            geminiClient.stats.collect { stats ->
+                _uiState.update { it.copy(geminiStats = stats) }
+            }
+        }
+        viewModelScope.launch {
+            bluetoothAudioRouter.routeState.collect { route ->
+                _uiState.update { it.copy(audioRoute = route) }
+            }
+        }
+        viewModelScope.launch {
+            voiceEngine.isRunning.collect { running ->
+                _uiState.update { it.copy(isAudioRunning = running) }
+            }
+        }
+        viewModelScope.launch {
+            voiceEngine.isMuted.collect { muted ->
+                _uiState.update { it.copy(isMicMuted = muted) }
+            }
+        }
+        viewModelScope.launch {
+            voiceEngine.micLevel.collect { level ->
+                _uiState.update { it.copy(micLevel = level) }
+            }
+        }
+        viewModelScope.launch {
+            voiceEngine.isModelSpeaking.collect { speaking ->
+                _uiState.update { it.copy(isModelSpeaking = speaking) }
+            }
+        }
+        viewModelScope.launch {
+            geminiClient.events.collect { event ->
+                handleGeminiEvent(event)
+            }
+        }
+    }
+
+    private fun handleGeminiEvent(event: GeminiServerEvent) {
+        when (event) {
+            is GeminiServerEvent.InputTranscript -> {
+                upsertTranscript(
+                    role = SpeakerRole.USER,
+                    chunk = event.text,
+                    finished = event.finished,
+                )
+            }
+
+            is GeminiServerEvent.OutputTranscript -> {
+                upsertTranscript(
+                    role = SpeakerRole.GEMINI,
+                    chunk = event.text,
+                    finished = event.finished,
+                )
+            }
+
+            is GeminiServerEvent.ModelText -> {
+                upsertTranscript(
+                    role = SpeakerRole.GEMINI,
+                    chunk = event.text,
+                    finished = false,
+                )
+            }
+
+            is GeminiServerEvent.ToolCallRequest -> {
+                event.calls.forEach { call -> executeVoiceToolCall(call) }
+            }
+
+            is GeminiServerEvent.Interrupted -> {
+                finalizeOpenTranscripts()
+                appendSystemNote("Interrupted — listening...")
+            }
+
+            is GeminiServerEvent.TurnComplete -> {
+                finalizeOpenTranscripts()
+            }
+
+            is GeminiServerEvent.GoAway -> {
+                appendSystemNote(
+                    "Gemini session expiring soon (${event.timeLeft ?: "reconnect recommended"}).",
+                )
+            }
+
+            is GeminiServerEvent.SetupComplete,
+            is GeminiServerEvent.AudioOutput,
+            -> Unit
+        }
+    }
+
+    private fun executeVoiceToolCall(call: GeminiToolCall) {
+        when (call.name) {
+            GeminiLiveProtocol.TOOL_CAPTURE_HIGH_RES_PHOTO -> {
+                appendSystemNote("Voice command -> capturing full-resolution glasses photo...")
+                glassesManager.captureHighResSnapshot { result ->
+                    result.onSuccess {
+                        geminiClient.sendToolResponse(
+                            callId = call.id,
+                            toolName = call.name,
+                            status = "ok",
+                            message = "High-resolution photo captured from Meta glasses and streamed into the session.",
+                        )
+                    }.onFailure { err ->
+                        geminiClient.sendToolResponse(
+                            callId = call.id,
+                            toolName = call.name,
+                            status = "error",
+                            message = err.message ?: "Camera stream is not active.",
+                        )
+                    }
+                }
+            }
+
+            GeminiLiveProtocol.TOOL_SET_VIDEO_STREAMING -> {
+                val enabled = runCatching {
+                    JSONObject(call.argsJson).optBoolean("enabled", true)
+                }.getOrDefault(true)
+                glassesManager.sendVideoToGeminiEnabled = enabled
+                _uiState.update { it.copy(isVideoToGeminiEnabled = enabled) }
+                appendSystemNote(
+                    if (enabled) "Voice command -> resumed live camera video." else "Voice command -> paused camera video.",
+                )
+                geminiClient.sendToolResponse(
+                    callId = call.id,
+                    toolName = call.name,
+                    status = "ok",
+                    message = if (enabled) "Camera video stream resumed." else "Camera video stream paused.",
+                )
+            }
+
+            GeminiLiveProtocol.TOOL_STOP_LIVE_SESSION -> {
+                appendSystemNote("Voice command -> ending live capture session.")
+                geminiClient.sendToolResponse(
+                    callId = call.id,
+                    toolName = call.name,
+                    status = "ok",
+                    message = "Stopping live capture session now.",
+                )
+                viewModelScope.launch {
+                    delay(1200L) // Let Gemini finish its brief spoken goodbye
+                    stopLiveSession()
+                }
+            }
+
+            else -> {
+                geminiClient.sendToolResponse(
+                    callId = call.id,
+                    toolName = call.name,
+                    status = "error",
+                    message = "Unsupported tool: ${call.name}",
+                )
+            }
+        }
+    }
+
+    private fun upsertTranscript(role: SpeakerRole, chunk: String, finished: Boolean) {
+        if (chunk.isEmpty() && !finished) return
+        _uiState.update { state ->
+            val current = state.transcript.toMutableList()
+            val last = current.lastOrNull()
+            if (last != null && last.role == role && last.isPartial) {
+                current[current.lastIndex] = last.copy(
+                    text = (last.text + chunk).trimStart(),
+                    isPartial = !finished,
+                )
+            } else if (chunk.isNotBlank()) {
+                current += TranscriptEntry(
+                    id = nextEntryId.getAndIncrement(),
+                    role = role,
+                    text = chunk.trimStart(),
+                    isPartial = !finished,
+                )
+            }
+            val trimmed = if (current.size > 60) current.takeLast(60) else current
+            state.copy(transcript = trimmed)
+        }
+    }
+
+    private fun finalizeOpenTranscripts() {
+        _uiState.update { state ->
+            state.copy(
+                transcript = state.transcript.map { entry ->
+                    if (entry.isPartial) entry.copy(isPartial = false) else entry
+                },
+            )
+        }
+    }
+
+    private fun appendSystemNote(message: String) {
+        _uiState.update { state ->
+            val updated = (state.transcript + TranscriptEntry(
+                id = nextEntryId.getAndIncrement(),
+                role = SpeakerRole.SYSTEM,
+                text = message,
+                isPartial = false,
+            )).takeLast(60)
+            state.copy(transcript = updated)
+        }
+    }
+
+    fun updateConfig(newConfig: GeminiLiveConfig) {
+        settingsRepository.saveConfig(newConfig)
+        applyConfigToManagers(newConfig)
+        _uiState.update { it.copy(config = newConfig, bannerMessage = "Settings saved") }
+    }
+
+    fun setGlassesStreamSettings(quality: VideoQuality, streamFps: Int) {
+        settingsRepository.saveGlassesVideoQuality(quality)
+        settingsRepository.saveGlassesStreamFps(streamFps)
+        glassesManager.videoQuality = quality
+        glassesManager.streamFrameRate = streamFps
+        _uiState.update { it.copy(videoQuality = quality, glassesStreamFps = streamFps) }
+    }
+
+    private fun applyConfigToManagers(config: GeminiLiveConfig) {
+        glassesManager.videoQuality = _uiState.value.videoQuality
+        glassesManager.streamFrameRate = _uiState.value.glassesStreamFps
+        glassesManager.geminiFrameIntervalMs = config.minFrameIntervalMs
+        glassesManager.geminiMaxDimension = config.maxVideoDimension
+        glassesManager.geminiJpegQuality = config.jpegQuality
+        handsFreeTrigger.customWakePhrase = config.customWakePhrase
+    }
+
+    fun registerWithMetaAi(activity: Activity) {
+        glassesManager.startRegistration(activity)
+    }
+
+    fun unregisterFromMetaAi(activity: Activity) {
+        glassesManager.startUnregistration(activity)
+    }
+
+    fun onDatCameraPermissionResult(granted: Boolean, errorMessage: String? = null) {
+        glassesManager.onPermissionResult(granted, errorMessage)
+        if (granted) {
+            appendSystemNote("Meta glasses camera permission granted.")
+        }
+    }
+
+    fun enableMockModeWithPhoneCamera(facing: CameraFacing = CameraFacing.BACK) {
+        glassesManager.stopStreaming()
+        mockController.enableMockRayBanWithPhoneCamera(facing)
+            .onSuccess {
+                glassesManager.refreshCameraPermissionStatus()
+                VoiceInvocationCoordinator.ensureStreamStarted()
+                _uiState.update {
+                    it.copy(bannerMessage = "Mock Ray-Ban Meta enabled (using phone camera)")
+                }
+                appendSystemNote("Mock Ray-Ban Meta paired using phone camera.")
+            }
+            .onFailure { err ->
+                _uiState.update { it.copy(bannerMessage = err.message ?: "Failed to enable mock glasses") }
+            }
+    }
+
+    fun simulateMetaVoiceLaunch() {
+        VoiceInvocationCoordinator.ensureStreamStarted()
+        mockController.simulateVoiceLaunch()
+            .onSuccess {
+                _uiState.update { it.copy(bannerMessage = "Simulated \"Hey Meta\" voice launch sent!") }
+            }
+            .onFailure { err ->
+                _uiState.update { it.copy(bannerMessage = err.message ?: "Mock voice launch failed") }
+            }
+    }
+
+    fun disableMockMode() {
+        glassesManager.stopStreaming()
+        mockController.disableMockMode()
+        _uiState.update { it.copy(bannerMessage = "Mock mode disabled — using real Meta glasses") }
+    }
+
+    fun toggleHandsFreeVoiceStandby() {
+        val currentEnabled = _uiState.value.voiceStandby.isEnabled
+        if (currentEnabled) {
+            handsFreeTrigger.stopStandbyListening()
+            if (!_uiState.value.isSessionActive) {
+                bluetoothAudioRouter.stopVoiceRouting()
+            }
+            appendSystemNote("Hands-free voice standby disabled.")
+        } else {
+            // Route glasses Bluetooth mic so the user can say "Hey Gemini" / "Start live capture"
+            bluetoothAudioRouter.startVoiceRouting()
+            if (_uiState.value.isSessionActive) {
+                // Will activate automatically once the current session ends
+                handsFreeTrigger.startStandbyListening()
+                handsFreeTrigger.pauseForActiveSession()
+            } else {
+                handsFreeTrigger.startStandbyListening()
+            }
+            val custom = _uiState.value.config.customWakePhrase.takeIf { it.isNotBlank() }
+            val hint = custom ?: "Hey Gemini\" or \"Start live capture"
+            appendSystemNote("Voice standby listening — say \"$hint\" to start live capture hands-free.")
+        }
+    }
+
+    fun startLiveSession() {
+        val state = _uiState.value
+        if (state.config.apiKey.isBlank()) {
+            _uiState.update {
+                it.copy(bannerMessage = "Add your Gemini API key in Settings first.")
+            }
+            return
+        }
+
+        // Suspend standby SpeechRecognizer so VoiceAudioEngine has exclusive mic access
+        handsFreeTrigger.pauseForActiveSession()
+
+        _uiState.update { it.copy(bannerMessage = null) }
+        glassesManager.clearError()
+
+        // 1. Route voice audio through paired Meta glasses (Bluetooth HFP/SCO) or phone fallback
+        bluetoothAudioRouter.startVoiceRouting()
+
+        // 2. Start Meta glasses camera stream if registered (or mock-paired)
+        val isRegistered = state.glasses.registrationState == RegistrationState.REGISTERED ||
+            state.mockDevice.isPaired
+        if (isRegistered) {
+            glassesManager.startStreaming()
+        } else {
+            appendSystemNote("Meta glasses not registered yet — starting voice-only Gemini session. Open Glasses menu to connect or enable Mock Mode.")
+        }
+
+        // 3. Connect Gemini Live WebSocket
+        geminiClient.connect(state.config)
+
+        // 4. Start full-duplex 16kHz mic capture & 24kHz speaker playback
+        voiceEngine.start().onFailure { err ->
+            _uiState.update {
+                it.copy(bannerMessage = "Audio error: ${err.message}")
+            }
+        }
+    }
+
+    fun stopLiveSession() {
+        voiceEngine.stop()
+        geminiClient.disconnect()
+        glassesManager.stopStreaming()
+        finalizeOpenTranscripts()
+        appendSystemNote("Live session stopped.")
+
+        if (_uiState.value.voiceStandby.isEnabled) {
+            // Keep Bluetooth audio routed for standby wake-phrase listening
+            handsFreeTrigger.resumeAfterSessionIfEnabled()
+        } else {
+            bluetoothAudioRouter.stopVoiceRouting()
+        }
+    }
+
+    fun toggleMute() {
+        val nextMuted = !_uiState.value.isMicMuted
+        voiceEngine.setMuted(nextMuted)
+        if (nextMuted && geminiClient.isReady) {
+            geminiClient.sendAudioStreamEnd()
+        }
+    }
+
+    fun toggleVideoToGemini() {
+        val next = !_uiState.value.isVideoToGeminiEnabled
+        glassesManager.sendVideoToGeminiEnabled = next
+        _uiState.update { it.copy(isVideoToGeminiEnabled = next) }
+        appendSystemNote(
+            if (next) "Live glasses video resumed to Gemini." else "Video paused to Gemini (audio only).",
+        )
+    }
+
+    fun sendTextPrompt(text: String) {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return
+        if (!geminiClient.isReady) {
+            _uiState.update { it.copy(bannerMessage = "Start a Live Session before sending prompts.") }
+            return
+        }
+        val sent = geminiClient.sendTextPrompt(trimmed)
+        if (sent) {
+            upsertTranscript(SpeakerRole.USER, trimmed, finished = true)
+        }
+    }
+
+    fun captureAndAskAboutView() {
+        glassesManager.captureHighResSnapshot { result ->
+            result.onSuccess {
+                _uiState.update { it.copy(bannerMessage = "HD snapshot sent to Gemini") }
+                if (geminiClient.isReady) {
+                    geminiClient.sendTextPrompt("Describe what I'm looking at in this high-resolution snapshot.")
+                    upsertTranscript(SpeakerRole.USER, "[HD Snapshot] What am I looking at?", finished = true)
+                }
+            }.onFailure { err ->
+                _uiState.update { it.copy(bannerMessage = err.message ?: "Snapshot failed") }
+            }
+        }
+    }
+
+    fun clearTranscript() {
+        _uiState.update { it.copy(transcript = emptyList()) }
+    }
+
+    fun dismissBanner() {
+        _uiState.update { it.copy(bannerMessage = null) }
+        glassesManager.clearError()
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        VoiceInvocationCoordinator.onLaunchAppRequested = null
+        handsFreeTrigger.release()
+        voiceEngine.release()
+        geminiClient.release()
+        glassesManager.release()
+        bluetoothAudioRouter.stopVoiceRouting()
+        mockController.disableMockMode()
+    }
+}

@@ -1,0 +1,422 @@
+package com.metagemini.live.glasses
+
+import android.app.Activity
+import android.graphics.Bitmap
+import android.util.Log
+import com.meta.wearable.dat.camera.Camera
+import com.meta.wearable.dat.camera.addCamera
+import com.meta.wearable.dat.camera.types.PhotoData
+import com.meta.wearable.dat.camera.types.StreamConfiguration
+import com.meta.wearable.dat.camera.types.StreamState
+import com.meta.wearable.dat.camera.types.VideoFrame
+import com.meta.wearable.dat.camera.types.VideoQuality
+import com.meta.wearable.dat.core.Wearables
+import com.meta.wearable.dat.core.selectors.AutoDeviceSelector
+import com.meta.wearable.dat.core.session.DeviceSession
+import com.meta.wearable.dat.core.session.DeviceSessionState
+import com.meta.wearable.dat.core.types.Permission
+import com.meta.wearable.dat.core.types.PermissionStatus
+import com.meta.wearable.dat.core.types.RegistrationState
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+
+data class GlassesStreamSnapshot(
+    val registrationState: RegistrationState = RegistrationState.UNAVAILABLE,
+    val connectedDeviceCount: Int = 0,
+    val cameraPermissionGranted: Boolean = false,
+    val sessionState: DeviceSessionState = DeviceSessionState.IDLE,
+    val streamState: StreamState = StreamState.STOPPED,
+    val frameWidth: Int = 0,
+    val frameHeight: Int = 0,
+    val measuredFps: Float = 0f,
+    val lastSentFrameKb: Int = 0,
+    val lastError: String? = null,
+) {
+    val isStreaming: Boolean
+        get() = streamState == StreamState.STREAMING || streamState == StreamState.STARTED
+}
+
+/**
+ * Manages the Meta Wearables DAT SDK lifecycle for non-display Meta glasses
+ * (Ray-Ban Meta Gen 1 / Gen 2, etc.):
+ * - App registration & camera permission checks via Meta AI app
+ * - DeviceSession creation, startup, and error monitoring
+ * - Camera attachment after DeviceSessionState.STARTED using HIGH (720x1280) resolution
+ *   and 15 FPS default to maximize Bluetooth bitrate per frame for crisp text & detail
+ * - Single-pass YUV -> high-quality JPEG encoding (zero double-JPEG loss) for Gemini Live
+ */
+class GlassesSessionManager(
+    private val onGeminiFrameJpeg: (ByteArray) -> Unit,
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    private val _snapshot = MutableStateFlow(GlassesStreamSnapshot())
+    val snapshot: StateFlow<GlassesStreamSnapshot> = _snapshot.asStateFlow()
+
+    private val _previewBitmap = MutableStateFlow<Bitmap?>(null)
+    val previewBitmap: StateFlow<Bitmap?> = _previewBitmap.asStateFlow()
+
+    @Volatile
+    private var session: DeviceSession? = null
+
+    @Volatile
+    private var camera: Camera? = null
+
+    private var sessionJobs: MutableList<Job> = mutableListOf()
+    private var streamJobs: MutableList<Job> = mutableListOf()
+
+    private val isDecodingFrame = AtomicBoolean(false)
+    private val lastGeminiSendMs = AtomicLong(0L)
+    private var fpsWindowStartMs = 0L
+    private var fpsFrameCount = 0
+
+    // Default HIGH (720x1280) @ 15 FPS: higher Bluetooth bitrate per frame than 24/30 FPS
+    @Volatile
+    var videoQuality: VideoQuality = VideoQuality.HIGH
+
+    @Volatile
+    var streamFrameRate: Int = 15
+
+    @Volatile
+    var geminiFrameIntervalMs: Long = 1000L
+
+    @Volatile
+    var geminiMaxDimension: Int = 1280
+
+    @Volatile
+    var geminiJpegQuality: Int = 92
+
+    @Volatile
+    var sendVideoToGeminiEnabled: Boolean = true
+
+    init {
+        scope.launch {
+            Wearables.registrationState.collect { regState ->
+                _snapshot.value = _snapshot.value.copy(registrationState = regState)
+                if (regState == RegistrationState.REGISTERED) {
+                    refreshCameraPermissionStatus()
+                }
+            }
+        }
+        scope.launch {
+            Wearables.devices.collect { devices ->
+                _snapshot.value = _snapshot.value.copy(connectedDeviceCount = devices.size)
+            }
+        }
+        scope.launch {
+            Wearables.registrationErrorStream.collect { error ->
+                Log.e(TAG, "Meta AI registration error: ${error.description}")
+                _snapshot.value = _snapshot.value.copy(
+                    lastError = "Registration error: ${error.description}",
+                )
+            }
+        }
+    }
+
+    fun startRegistration(activity: Activity) {
+        _snapshot.value = _snapshot.value.copy(lastError = null)
+        Wearables.startRegistration(activity)
+    }
+
+    fun startUnregistration(activity: Activity) {
+        stopStreaming()
+        Wearables.startUnregistration(activity)
+    }
+
+    fun refreshCameraPermissionStatus() {
+        scope.launch {
+            Wearables.checkPermissionStatus(Permission.CAMERA)
+                .onSuccess { status ->
+                    _snapshot.value = _snapshot.value.copy(
+                        cameraPermissionGranted = status == PermissionStatus.Granted,
+                    )
+                }
+                .onFailure { error, _ ->
+                    Log.w(TAG, "checkPermissionStatus failed: ${error.description}")
+                }
+        }
+    }
+
+    fun onPermissionResult(granted: Boolean, errorMessage: String? = null) {
+        _snapshot.value = _snapshot.value.copy(
+            cameraPermissionGranted = granted,
+            lastError = errorMessage,
+        )
+    }
+
+    fun startStreaming() {
+        if (session != null) {
+            Log.d(TAG, "Session already active; ignoring duplicate startStreaming")
+            return
+        }
+
+        _snapshot.value = _snapshot.value.copy(
+            lastError = null,
+            sessionState = DeviceSessionState.STARTING,
+        )
+
+        Wearables.createSession(AutoDeviceSelector()).fold(
+            onSuccess = { createdSession ->
+                session = createdSession
+                observeSession(createdSession)
+                // Fire-and-forget: subscribe to state & errors BEFORE calling start()
+                createdSession.start()
+            },
+            onFailure = { error, _ ->
+                Log.e(TAG, "createSession failed: ${error.description}")
+                _snapshot.value = _snapshot.value.copy(
+                    sessionState = DeviceSessionState.STOPPED,
+                    lastError = "Glasses session failed: ${error.description}",
+                )
+            },
+        )
+    }
+
+    private fun observeSession(activeSession: DeviceSession) {
+        sessionJobs.forEach { it.cancel() }
+        sessionJobs.clear()
+
+        sessionJobs += scope.launch {
+            activeSession.errors.collect { error ->
+                Log.e(TAG, "DeviceSession error: ${error.description}")
+                _snapshot.value = _snapshot.value.copy(
+                    lastError = "Glasses error: ${error.description}",
+                )
+            }
+        }
+
+        sessionJobs += scope.launch {
+            activeSession.state.collect { state ->
+                Log.i(TAG, "DeviceSession state -> $state")
+                _snapshot.value = _snapshot.value.copy(sessionState = state)
+                when (state) {
+                    DeviceSessionState.STARTED -> attachCameraIfNeeded(activeSession)
+                    DeviceSessionState.STOPPED -> clearSessionReferences(activeSession)
+                    else -> Unit
+                }
+            }
+        }
+    }
+
+    private fun attachCameraIfNeeded(activeSession: DeviceSession) {
+        // Resumed sessions keep attached capabilities; never call addCamera twice
+        if (camera != null) return
+
+        val config = StreamConfiguration(
+            videoQuality = videoQuality,
+            frameRate = streamFrameRate,
+        )
+        activeSession.addCamera(config).fold(
+            onSuccess = { addedCamera ->
+                camera = addedCamera
+                observeCameraStream(addedCamera)
+                addedCamera.stream.start().onFailure { error, _ ->
+                    Log.e(TAG, "stream.start() failed: ${error.description}")
+                    _snapshot.value = _snapshot.value.copy(
+                        lastError = "Camera stream failed: ${error.description}",
+                    )
+                }
+            },
+            onFailure = { error, _ ->
+                Log.e(TAG, "addCamera failed: ${error.description}")
+                _snapshot.value = _snapshot.value.copy(
+                    lastError = "Attach camera failed: ${error.description}",
+                )
+            },
+        )
+    }
+
+    private fun observeCameraStream(activeCamera: Camera) {
+        streamJobs.forEach { it.cancel() }
+        streamJobs.clear()
+
+        streamJobs += scope.launch {
+            activeCamera.stream.state.collect { state ->
+                Log.i(TAG, "Camera stream state -> $state")
+                _snapshot.value = _snapshot.value.copy(streamState = state)
+            }
+        }
+
+        streamJobs += scope.launch {
+            activeCamera.stream.errorStream.collect { error ->
+                Log.e(TAG, "Camera stream error: ${error.description}")
+                _snapshot.value = _snapshot.value.copy(
+                    lastError = "Stream error: ${error.description}",
+                )
+            }
+        }
+
+        streamJobs += scope.launch {
+            activeCamera.stream.videoStream.collect { frame ->
+                processVideoFrame(frame)
+            }
+        }
+    }
+
+    private fun processVideoFrame(frame: VideoFrame) {
+        if (!isDecodingFrame.compareAndSet(false, true)) return
+        try {
+            val now = System.currentTimeMillis()
+            val shouldSendToGemini = if (sendVideoToGeminiEnabled) {
+                val lastSent = lastGeminiSendMs.get()
+                now - lastSent >= geminiFrameIntervalMs && lastGeminiSendMs.compareAndSet(lastSent, now)
+            } else {
+                false
+            }
+
+            // Single-pass direct YUV -> JPEG encoding (no double-JPEG compression!)
+            val processed = VideoFrameConverter.processI420Frame(
+                buffer = frame.buffer,
+                width = frame.width,
+                height = frame.height,
+                encodeForGemini = shouldSendToGemini,
+                maxDimension = geminiMaxDimension,
+                geminiJpegQuality = geminiJpegQuality,
+            ) ?: return
+
+            _previewBitmap.value = processed.previewBitmap
+
+            val jpegForGemini = processed.geminiJpeg
+            if (jpegForGemini != null && jpegForGemini.isNotEmpty()) {
+                onGeminiFrameJpeg(jpegForGemini)
+                val sizeKb = ((jpegForGemini.size + 512) / 1024).coerceAtLeast(1)
+                if (_snapshot.value.lastSentFrameKb != sizeKb) {
+                    _snapshot.value = _snapshot.value.copy(lastSentFrameKb = sizeKb)
+                }
+            }
+
+            if (fpsWindowStartMs == 0L) {
+                fpsWindowStartMs = now
+            }
+            fpsFrameCount++
+            val elapsed = now - fpsWindowStartMs
+            if (elapsed >= 1000L) {
+                val fps = fpsFrameCount * 1000f / elapsed.toFloat()
+                fpsWindowStartMs = now
+                fpsFrameCount = 0
+                _snapshot.value = _snapshot.value.copy(
+                    frameWidth = frame.width,
+                    frameHeight = frame.height,
+                    measuredFps = fps,
+                )
+            } else if (_snapshot.value.frameWidth != frame.width || _snapshot.value.frameHeight != frame.height) {
+                _snapshot.value = _snapshot.value.copy(
+                    frameWidth = frame.width,
+                    frameHeight = frame.height,
+                )
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "Frame decode error: ${t.message}")
+        } finally {
+            isDecodingFrame.set(false)
+        }
+    }
+
+    /**
+     * Captures a full-resolution still photo from the active glasses stream (supporting both
+     * Bitmap and HEIC outputs) and forwards it to Gemini Live at 95% JPEG quality (up to 1920px).
+     */
+    fun captureHighResSnapshot(onResult: (Result<ByteArray>) -> Unit) {
+        val activeCamera = camera
+        if (activeCamera == null) {
+            onResult(Result.failure(IllegalStateException("Glasses camera stream is not active.")))
+            return
+        }
+        scope.launch {
+            activeCamera.stream.capturePhoto()
+                .onSuccess { photoData ->
+                    val jpeg = when (photoData) {
+                        is PhotoData.Bitmap -> VideoFrameConverter.bitmapToHighQualityJpeg(
+                            bitmap = photoData.bitmap,
+                            maxDimension = 1920,
+                            jpegQuality = 95,
+                        )
+
+                        is PhotoData.HEIC -> {
+                            val rawHeic = VideoFrameConverter.copyBufferBytes(photoData.data)
+                            VideoFrameConverter.imageBytesToHighQualityJpeg(
+                                encodedBytes = rawHeic,
+                                maxDimension = 1920,
+                                jpegQuality = 95,
+                            )
+                        }
+                    }
+
+                    if (jpeg != null && jpeg.isNotEmpty()) {
+                        onGeminiFrameJpeg(jpeg)
+                        val sizeKb = ((jpeg.size + 512) / 1024).coerceAtLeast(1)
+                        _snapshot.value = _snapshot.value.copy(lastSentFrameKb = sizeKb)
+                        onResult(Result.success(jpeg))
+                    } else {
+                        val msg = "Captured photo could not be decoded to JPEG"
+                        _snapshot.value = _snapshot.value.copy(lastError = msg)
+                        onResult(Result.failure(IllegalStateException(msg)))
+                    }
+                }
+                .onFailure { error, _ ->
+                    val msg = "Photo capture failed: ${error.description}"
+                    _snapshot.value = _snapshot.value.copy(lastError = msg)
+                    onResult(Result.failure(IllegalStateException(msg)))
+                }
+        }
+    }
+
+    fun stopStreaming() {
+        val activeCamera = camera
+        val activeSession = session
+        camera = null
+        session = null
+
+        streamJobs.forEach { it.cancel() }
+        streamJobs.clear()
+        sessionJobs.forEach { it.cancel() }
+        sessionJobs.clear()
+
+        runCatching { activeCamera?.stop() }
+        runCatching { activeSession?.stop() }
+
+        fpsWindowStartMs = 0L
+        fpsFrameCount = 0
+        _snapshot.value = _snapshot.value.copy(
+            sessionState = DeviceSessionState.STOPPED,
+            streamState = StreamState.STOPPED,
+            measuredFps = 0f,
+            lastSentFrameKb = 0,
+        )
+    }
+
+    private fun clearSessionReferences(stoppedSession: DeviceSession) {
+        if (session !== stoppedSession) return
+        camera = null
+        session = null
+        streamJobs.forEach { it.cancel() }
+        streamJobs.clear()
+        _snapshot.value = _snapshot.value.copy(
+            streamState = StreamState.STOPPED,
+            measuredFps = 0f,
+            lastSentFrameKb = 0,
+        )
+    }
+
+    fun clearError() {
+        _snapshot.value = _snapshot.value.copy(lastError = null)
+    }
+
+    fun release() {
+        stopStreaming()
+        scope.cancel()
+    }
+
+    companion object {
+        private const val TAG = "GlassesSessionManager"
+    }
+}

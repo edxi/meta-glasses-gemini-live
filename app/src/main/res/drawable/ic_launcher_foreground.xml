@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Stylized glasses frame -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#60A5FA"
+        android:strokeWidth="4.5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M24,52 C24,45 30,42 38,42 C46,42 50,46 50,52 C50,59 45,64 37,64 C29,64 24,59 24,52 Z" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#60A5FA"
+        android:strokeWidth="4.5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M58,52 C58,46 62,42 70,42 C78,42 84,45 84,52 C84,59 79,64 71,64 C63,64 58,59 58,52 Z" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#60A5FA"
+        android:strokeWidth="4"
+        android:strokeLineCap="round"
+        android:pathData="M50,51 Q54,48 58,51" />
+    <!-- Gemini-inspired 4-point star sparkle -->
+    <path
+        android:fillColor="#A78BFA"
+        android:pathData="M54,23 L56.5,30.5 L64,33 L56.5,35.5 L54,43 L51.5,35.5 L44,33 L51.5,30.5 Z" />
+</vector>
