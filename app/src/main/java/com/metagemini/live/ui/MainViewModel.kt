@@ -19,17 +19,26 @@ import com.metagemini.live.gemini.GeminiLiveProtocol
 import com.metagemini.live.gemini.GeminiServerEvent
 import com.metagemini.live.gemini.GeminiStreamStats
 import com.metagemini.live.gemini.GeminiToolCall
+import com.metagemini.live.glasses.CompressedHevcFrame
 import com.metagemini.live.glasses.GlassesSessionManager
+import com.metagemini.live.glasses.GlassesSessionMode
 import com.metagemini.live.glasses.GlassesStreamSnapshot
+import com.metagemini.live.glasses.HevcParameterSetCollector
+import com.metagemini.live.glasses.HevcPreviewDecoder
 import com.metagemini.live.glasses.MockDeviceUiState
 import com.metagemini.live.glasses.MockGlassesController
 import com.metagemini.live.service.LiveSessionService
+import com.metagemini.live.streaming.AvcParameterSetCollector
+import com.metagemini.live.streaming.UsbStreamSnapshot
+import com.metagemini.live.streaming.UsbVideoStreamServer
+import com.metagemini.live.streaming.YuvH264Encoder
 import com.metagemini.live.voice.HandsFreeTriggerState
 import com.metagemini.live.voice.HandsFreeVoiceTrigger
 import com.metagemini.live.voice.VoiceInvocationCoordinator
 import com.metagemini.live.voice.VoiceInvocationStatus
 import com.metagemini.live.voice.VoiceTriggerAction
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -57,6 +66,11 @@ data class LiveUiState(
     val isVideoToGeminiEnabled: Boolean = true,
     val videoQuality: VideoQuality = VideoQuality.HIGH,
     val glassesStreamFps: Int = SettingsRepository.DEFAULT_GLASSES_STREAM_FPS,
+    val meetingPreviewActive: Boolean = false,
+    val meetingVideoQuality: VideoQuality = VideoQuality.MEDIUM,
+    val meetingStreamFps: Int = SettingsRepository.DEFAULT_MEETING_STREAM_FPS,
+    val usbStream: UsbStreamSnapshot = UsbStreamSnapshot(),
+    val usbStreamEnabled: Boolean = false,
     val transcript: List<TranscriptEntry> = emptyList(),
     val bannerMessage: String? = null,
 ) {
@@ -66,7 +80,8 @@ data class LiveUiState(
             geminiState == GeminiConnectionState.READY ||
             geminiState == GeminiConnectionState.RECONNECTING ||
             glasses.isStreaming ||
-            isAudioRunning
+            isAudioRunning ||
+            meetingPreviewActive
 }
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -81,12 +96,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private lateinit var geminiClient: GeminiLiveClient
     private lateinit var glassesManager: GlassesSessionManager
     private lateinit var handsFreeTrigger: HandsFreeVoiceTrigger
+    private val hevcPreviewDecoder = HevcPreviewDecoder()
+    private val meetingHevcCsd = HevcParameterSetCollector()
+    private val meetingAvcCsd = AvcParameterSetCollector()
+    private var usbStreamServer: UsbVideoStreamServer? = null
+    private var usbSnapshotJob: Job? = null
+    private var yuvH264Encoder: YuvH264Encoder? = null
 
     private val _uiState = MutableStateFlow(
         LiveUiState(
             config = settingsRepository.loadConfig(),
             videoQuality = settingsRepository.loadGlassesVideoQuality(),
             glassesStreamFps = settingsRepository.loadGlassesStreamFps(),
+            meetingVideoQuality = settingsRepository.loadMeetingVideoQuality(),
+            meetingStreamFps = settingsRepository.loadMeetingStreamFps(),
+            usbStream = UsbStreamSnapshot(port = settingsRepository.loadUsbStreamPort()),
         ),
     )
     val uiState: StateFlow<LiveUiState> = _uiState.asStateFlow()
@@ -117,6 +141,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (geminiClient.isReady) {
                     geminiClient.sendVideoFrameJpeg(jpegBytes)
                 }
+            },
+            onCompressedHevcFrame = { frame -> handleMeetingHevcFrame(frame) },
+            onMeetingYuvFrame = { i420, width, height, pts ->
+                handleMeetingYuvFrame(i420, width, height, pts)
             },
         )
 
@@ -182,6 +210,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             glassesManager.snapshot.collect { snap ->
                 _uiState.update { it.copy(glasses = snap) }
+            }
+        }
+        viewModelScope.launch {
+            LiveSessionService.foregroundStartError.collect { error ->
+                if (!error.isNullOrBlank() && _uiState.value.meetingPreviewActive) {
+                    _uiState.update { it.copy(bannerMessage = error) }
+                    stopMeetingPreview()
+                }
             }
         }
         viewModelScope.launch {
@@ -425,8 +461,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun applyConfigToManagers(config: GeminiLiveConfig) {
-        glassesManager.videoQuality = _uiState.value.videoQuality
-        glassesManager.streamFrameRate = _uiState.value.glassesStreamFps
+        if (_uiState.value.meetingPreviewActive) {
+            glassesManager.videoQuality = _uiState.value.meetingVideoQuality
+            glassesManager.streamFrameRate = _uiState.value.meetingStreamFps
+        } else {
+            glassesManager.videoQuality = _uiState.value.videoQuality
+            glassesManager.streamFrameRate = _uiState.value.glassesStreamFps
+        }
         glassesManager.geminiFrameIntervalMs = config.minFrameIntervalMs
         glassesManager.geminiMaxDimension = config.maxVideoDimension
         glassesManager.geminiJpegQuality = config.jpegQuality
@@ -505,8 +546,176 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun attachMeetingPreviewSurface(surface: android.view.Surface?) {
+        hevcPreviewDecoder.setSurface(surface)
+        if (surface != null) {
+            val quality = _uiState.value.meetingVideoQuality
+            val (width, height) = meetingPreviewSize(quality)
+            hevcPreviewDecoder.start(width, height)
+        }
+    }
+
+    fun reportMeetingPreviewPermissionDenied() {
+        _uiState.update {
+            it.copy(bannerMessage = "Bluetooth permission is required for Meeting Preview.")
+        }
+    }
+
+    fun startMeetingPreview() {
+        val state = _uiState.value
+        if (state.meetingPreviewActive) return
+        if (state.isSessionActive && !state.meetingPreviewActive) {
+            stopLiveSession()
+        }
+
+        handsFreeTrigger.pauseForActiveSession()
+        bluetoothAudioRouter.stopVoiceRouting()
+        glassesManager.clearError()
+        glassesManager.sessionMode = GlassesSessionMode.MEETING_PREVIEW
+        glassesManager.compressVideo = true
+        glassesManager.sendVideoToGeminiEnabled = false
+        glassesManager.videoQuality = state.meetingVideoQuality
+        glassesManager.streamFrameRate = state.meetingStreamFps
+
+        if (!LiveSessionService.start(getApplication(), LiveSessionService.MODE_MEETING)) {
+            _uiState.update {
+                it.copy(bannerMessage = "Bluetooth permission is required for Meeting Preview.")
+            }
+            return
+        }
+        meetingHevcCsd.reset()
+        meetingAvcCsd.reset()
+        val (width, height) = meetingPreviewSize(state.meetingVideoQuality)
+        hevcPreviewDecoder.start(width, height)
+        _uiState.update { it.copy(meetingPreviewActive = true, bannerMessage = null) }
+
+        val isRegistered = state.glasses.registrationState == RegistrationState.REGISTERED ||
+            state.mockDevice.isPaired
+        if (isRegistered) {
+            glassesManager.startStreaming()
+        } else {
+            _uiState.update {
+                it.copy(bannerMessage = "Register glasses or enable Mock Mode before Meeting Preview.")
+            }
+        }
+    }
+
+    fun stopMeetingPreview() {
+        stopUsbStream()
+        hevcPreviewDecoder.stop()
+        meetingHevcCsd.reset()
+        meetingAvcCsd.reset()
+        glassesManager.stopStreaming()
+        glassesManager.sessionMode = GlassesSessionMode.GEMINI_LIVE
+        glassesManager.compressVideo = false
+        glassesManager.sendVideoToGeminiEnabled = true
+        glassesManager.videoQuality = _uiState.value.videoQuality
+        glassesManager.streamFrameRate = _uiState.value.glassesStreamFps
+        LiveSessionService.stop(getApplication())
+        _uiState.update {
+            it.copy(
+                meetingPreviewActive = false,
+                usbStreamEnabled = false,
+                usbStream = it.usbStream.copy(isRunning = false, clientCount = 0),
+            )
+        }
+        if (_uiState.value.voiceStandby.isEnabled) {
+            handsFreeTrigger.resumeAfterSessionIfEnabled()
+        }
+    }
+
+    fun setMeetingPreviewPreset(quality: VideoQuality, fps: Int) {
+        settingsRepository.saveMeetingVideoQuality(quality)
+        settingsRepository.saveMeetingStreamFps(fps)
+        _uiState.update { it.copy(meetingVideoQuality = quality, meetingStreamFps = fps) }
+        if (_uiState.value.meetingPreviewActive) {
+            glassesManager.videoQuality = quality
+            glassesManager.streamFrameRate = fps
+            glassesManager.compressVideo = true
+            meetingHevcCsd.reset()
+            meetingAvcCsd.reset()
+            val (width, height) = meetingPreviewSize(quality)
+            hevcPreviewDecoder.resetForRestart(width, height)
+            viewModelScope.launch {
+                glassesManager.restartStreamingAwaitingStop()
+            }
+        }
+    }
+
+    fun toggleUsbStream() {
+        if (_uiState.value.usbStreamEnabled) {
+            stopUsbStream()
+        } else {
+            startUsbStream()
+        }
+    }
+
+    private fun startUsbStream() {
+        if (!_uiState.value.meetingPreviewActive) return
+        val port = settingsRepository.loadUsbStreamPort()
+        val server = UsbVideoStreamServer(port)
+        val started = server.start()
+        if (started.isFailure) {
+            _uiState.update {
+                it.copy(bannerMessage = started.exceptionOrNull()?.message ?: "USB stream failed to bind")
+            }
+            return
+        }
+        meetingHevcCsd.complete()?.let { server.seedHevcCsd(it) }
+        meetingAvcCsd.complete()?.let { server.seedAvcCsd(it) }
+        usbStreamServer = server
+        _uiState.update { it.copy(usbStreamEnabled = true, usbStream = server.snapshot.value) }
+        usbSnapshotJob?.cancel()
+        usbSnapshotJob = viewModelScope.launch {
+            server.snapshot.collect { snap ->
+                _uiState.update { it.copy(usbStream = snap, usbStreamEnabled = snap.isRunning) }
+            }
+        }
+    }
+
+    private fun stopUsbStream() {
+        usbSnapshotJob?.cancel()
+        usbSnapshotJob = null
+        yuvH264Encoder?.stop()
+        yuvH264Encoder = null
+        usbStreamServer?.stop()
+        usbStreamServer = null
+        _uiState.update {
+            it.copy(
+                usbStreamEnabled = false,
+                usbStream = it.usbStream.copy(isRunning = false, clientCount = 0, framesSent = 0),
+            )
+        }
+    }
+
+    private fun handleMeetingHevcFrame(frame: CompressedHevcFrame) {
+        meetingHevcCsd.offer(frame.data)
+        hevcPreviewDecoder.decode(frame.data, frame.presentationTimeUs, frame.isCodecConfig)
+        usbStreamServer?.offerHevc(frame.data, frame.isCodecConfig)
+    }
+
+    private fun handleMeetingYuvFrame(i420: ByteArray, width: Int, height: Int, presentationTimeUs: Long) {
+        val server = usbStreamServer ?: return
+        val encoder = yuvH264Encoder ?: YuvH264Encoder { encoded, isConfig ->
+            meetingAvcCsd.offer(encoded)
+            server.offerH264(encoded, isConfig)
+        }.also { yuvH264Encoder = it }
+        encoder.encodeI420(i420, width, height, presentationTimeUs)
+    }
+
+    private fun meetingPreviewSize(quality: VideoQuality): Pair<Int, Int> {
+        return when (quality) {
+            VideoQuality.HIGH -> 720 to 1280
+            VideoQuality.LOW -> 360 to 640
+            else -> 504 to 896
+        }
+    }
+
     fun startLiveSession() {
         val state = _uiState.value
+        if (state.meetingPreviewActive) {
+            stopMeetingPreview()
+        }
         if (state.config.apiKey.isBlank()) {
             _uiState.update {
                 it.copy(bannerMessage = "Add your Gemini API key in Settings first.")
@@ -519,6 +728,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         _uiState.update { it.copy(bannerMessage = null) }
         glassesManager.clearError()
+        glassesManager.sessionMode = GlassesSessionMode.GEMINI_LIVE
+        glassesManager.compressVideo = false
+        glassesManager.sendVideoToGeminiEnabled = true
+        glassesManager.videoQuality = _uiState.value.videoQuality
+        glassesManager.streamFrameRate = _uiState.value.glassesStreamFps
 
         // 0. Start foreground service + partial wake lock so screen-off won't kill mic or sockets
         LiveSessionService.start(getApplication())
@@ -547,6 +761,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun stopLiveSession() {
+        if (_uiState.value.meetingPreviewActive) {
+            stopMeetingPreview()
+            return
+        }
         LiveSessionService.stop(getApplication())
         voiceEngine.stop()
         geminiClient.disconnect()
@@ -617,6 +835,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         super.onCleared()
+        stopUsbStream()
+        hevcPreviewDecoder.stop()
         LiveSessionService.stop(getApplication())
         VoiceInvocationCoordinator.onLaunchAppRequested = null
         handsFreeTrigger.release()

@@ -27,7 +27,9 @@ import com.metagemini.live.ui.GeminiSettingsSheet
 import com.metagemini.live.ui.GlassesConnectionSheet
 import com.metagemini.live.ui.LiveHudScreen
 import com.metagemini.live.ui.MainViewModel
+import com.metagemini.live.ui.MeetingPreviewScreen
 import com.metagemini.live.ui.theme.MetaGeminiTheme
+import com.meta.wearable.dat.camera.types.VideoQuality
 import com.metagemini.live.voice.VoiceInvocationCoordinator
 
 class MainActivity : ComponentActivity() {
@@ -69,6 +71,20 @@ class MainActivity : ComponentActivity() {
                         hasPermission(Manifest.permission.RECORD_AUDIO)
                     if (audioGranted) {
                         viewModel.startLiveSession()
+                    }
+                }
+
+                val meetingPermissionsLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.RequestMultiplePermissions(),
+                ) { results ->
+                    val bluetoothGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+                        results[Manifest.permission.BLUETOOTH_CONNECT] == true ||
+                        hasPermission(Manifest.permission.BLUETOOTH_CONNECT)
+                    if (bluetoothGranted) {
+                        viewModel.startMeetingPreview()
+                    } else {
+                        viewModel.dismissBanner()
+                        viewModel.reportMeetingPreviewPermissionDenied()
                     }
                 }
 
@@ -120,7 +136,23 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                LiveHudScreen(
+                if (uiState.meetingPreviewActive) {
+                    MeetingPreviewScreen(
+                        uiState = uiState,
+                        previewBitmap = previewBitmap,
+                        onSurfaceReady = { viewModel.attachMeetingPreviewSurface(it) },
+                        onExit = { viewModel.stopMeetingPreview() },
+                        onToggleQuality = {
+                            val nextHigh = uiState.meetingVideoQuality != VideoQuality.HIGH
+                            if (nextHigh) {
+                                viewModel.setMeetingPreviewPreset(VideoQuality.HIGH, 30)
+                            } else {
+                                viewModel.setMeetingPreviewPreset(VideoQuality.MEDIUM, 24)
+                            }
+                        },
+                        onToggleUsbStream = { viewModel.toggleUsbStream() },
+                    )
+                } else LiveHudScreen(
                     uiState = uiState,
                     previewBitmap = previewBitmap,
                     onStartLive = {
@@ -129,6 +161,14 @@ class MainActivity : ComponentActivity() {
                             viewModel.startLiveSession()
                         } else {
                             livePermissionsLauncher.launch(needed.toTypedArray())
+                        }
+                    },
+                    onStartMeetingPreview = {
+                        val needed = missingMeetingPreviewPermissions()
+                        if (needed.isEmpty()) {
+                            viewModel.startMeetingPreview()
+                        } else {
+                            meetingPermissionsLauncher.launch(needed.toTypedArray())
                         }
                     },
                     onStopLive = { viewModel.stopLiveSession() },
@@ -205,6 +245,21 @@ class MainActivity : ComponentActivity() {
         if (VoiceInvocationCoordinator.handleActivityIntent(intent)) {
             if (missingAudioAndBluetoothPermissions().isEmpty() && !viewModel.uiState.value.isSessionActive) {
                 viewModel.startLiveSession()
+            }
+        }
+    }
+
+    private fun missingMeetingPreviewPermissions(): List<String> {
+        return buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                !hasPermission(Manifest.permission.BLUETOOTH_CONNECT)
+            ) {
+                add(Manifest.permission.BLUETOOTH_CONNECT)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                !hasPermission(Manifest.permission.POST_NOTIFICATIONS)
+            ) {
+                add(Manifest.permission.POST_NOTIFICATIONS)
             }
         }
     }

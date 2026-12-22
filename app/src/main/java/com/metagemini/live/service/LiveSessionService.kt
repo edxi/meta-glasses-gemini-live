@@ -22,6 +22,7 @@ import com.metagemini.live.MainActivity
 class LiveSessionService : Service() {
 
     private var wakeLock: PowerManager.WakeLock? = null
+    private var sessionMode: String = MODE_GEMINI
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -37,14 +38,17 @@ class LiveSessionService : Service() {
             return START_NOT_STICKY
         }
 
+        sessionMode = intent?.getStringExtra(EXTRA_MODE) ?: MODE_GEMINI
         val notification = buildNotification()
         if (!promoteToForeground(notification)) {
             Log.w(TAG, "Unable to promote LiveSessionService to foreground; stopping service")
+            _foregroundStartError.value = "Could not keep Meeting Preview / Live session running in the foreground. Allow Bluetooth and notifications, then retry."
             releaseWakeLock()
             stopSelf()
             return START_NOT_STICKY
         }
 
+        _foregroundStartError.value = null
         acquireWakeLock()
         return START_NOT_STICKY
     }
@@ -55,7 +59,8 @@ class LiveSessionService : Service() {
     }
 
     private fun promoteToForeground(notification: Notification): Boolean {
-        val hasMic = ContextCompat.checkSelfPermission(
+        val wantsMicrophone = sessionMode != MODE_MEETING
+        val hasMic = wantsMicrophone && ContextCompat.checkSelfPermission(
             this,
             Manifest.permission.RECORD_AUDIO,
         ) == PackageManager.PERMISSION_GRANTED
@@ -125,7 +130,7 @@ class LiveSessionService : Service() {
             "Gemini Live Session",
             NotificationManager.IMPORTANCE_LOW,
         ).apply {
-            description = "Keeps Meta Glasses Gemini Live active when the screen is off"
+            description = "Keeps Meta Glasses sessions active when the screen is off"
             setShowBadge(false)
         }
         manager.createNotificationChannel(channel)
@@ -142,9 +147,16 @@ class LiveSessionService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
+        val meeting = sessionMode == MODE_MEETING
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("Gemini Live Session Active")
-            .setContentText("Voice & glasses connection active with screen off")
+            .setContentTitle(if (meeting) "Meeting Preview Active" else "Gemini Live Session Active")
+            .setContentText(
+                if (meeting) {
+                    "Glasses camera preview / USB stream stays up with screen off"
+                } else {
+                    "Voice & glasses connection active with screen off"
+                },
+            )
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -196,15 +208,35 @@ class LiveSessionService : Service() {
         private const val ACTION_STOP = "com.metagemini.live.action.STOP_LIVE_SESSION"
         private const val WAKE_LOCK_TAG = "MetaGeminiLive:LiveSessionWakeLock"
         private const val WAKE_LOCK_TIMEOUT_MS = 4L * 60L * 60L * 1000L
+        const val EXTRA_MODE = "session_mode"
+        const val MODE_GEMINI = "gemini"
+        const val MODE_MEETING = "meeting"
 
-        fun start(context: Context) {
+        private val _foregroundStartError = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
+        val foregroundStartError: kotlinx.coroutines.flow.StateFlow<String?> = _foregroundStartError
+
+        fun start(context: Context, mode: String = MODE_GEMINI): Boolean {
             val appContext = context.applicationContext
-            val intent = Intent(appContext, LiveSessionService::class.java).setAction(ACTION_START)
-            runCatching {
+            if (mode == MODE_MEETING &&
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                ContextCompat.checkSelfPermission(
+                    appContext,
+                    Manifest.permission.BLUETOOTH_CONNECT,
+                ) != PackageManager.PERMISSION_GRANTED
+            ) {
+                _foregroundStartError.value = "Bluetooth permission is required for Meeting Preview."
+                return false
+            }
+            val intent = Intent(appContext, LiveSessionService::class.java)
+                .setAction(ACTION_START)
+                .putExtra(EXTRA_MODE, mode)
+            return runCatching {
                 ContextCompat.startForegroundService(appContext, intent)
+                true
             }.onFailure { err ->
                 Log.e(TAG, "Failed to start LiveSessionService", err)
-            }
+                _foregroundStartError.value = err.message ?: "Failed to start foreground service"
+            }.getOrDefault(false)
         }
 
         fun stop(context: Context) {

@@ -1,6 +1,6 @@
 # Meta Glasses Gemini Live (Android)
 
-An Android companion app (Kotlin + Jetpack Compose) for **Meta non-display AI glasses** (Ray-Ban Meta Gen 1 & Gen 2, Oakley Meta, etc.) built on the **Meta Wearables Device Access Toolkit (DAT) SDK 1.1.1** and the **Google Gemini Live API** (`BidiGenerateContent` over WebSockets).
+An Android companion app (Kotlin + Jetpack Compose) for **Meta non-display AI glasses** (Ray-Ban Meta Gen 1 & Gen 2, Oakley Meta, etc.) built on the **Meta Wearables Device Access Toolkit (DAT) SDK 1.2.0** and the **Google Gemini Live API** (`BidiGenerateContent` over WebSockets).
 
 ## What It Does
 
@@ -10,6 +10,7 @@ An Android companion app (Kotlin + Jetpack Compose) for **Meta non-display AI gl
 - **Live Conversation HUD**: Translucent real-time transcript overlay displaying both user input transcription and Gemini spoken output transcription, plus optional text follow-ups and on-demand high-resolution photo capture (`camera.stream.capturePhoto()`).
 - **Zero-Backend Direct Connection**: Connects directly from your phone to the Gemini Live WebSocket endpoint using your Google AI Studio API key.
 - **Test Without Physical Glasses (MockDeviceKit)**: Built-in `mwdat-mockdevice` controller lets you simulate paired Ray-Ban Meta glasses using your Android phone's back camera.
+- **Meeting Preview (macOS video meetings)**: One-tap camera-only mode that skips Gemini Live, Bluetooth HFP/SCO, and JPEG uploads so Bluetooth Classic stays available for glasses video. Fullscreen HUD-free preview for `scrcpy` window sharing, plus an optional localhost USB elementary stream for `ffplay` / OBS.
 
 ## Architecture
 
@@ -52,11 +53,11 @@ app/src/main/java/com/metagemini/live/
    ./gradlew testDebugUnitTest
    ```
    The debug APK is written to `app/build/outputs/apk/debug/app-debug.apk`.
-2. *(Optional)* Pre-fill `gemini.api.key`, `mwdat.application.id`, and `mwdat.client.token` in `local.properties` (defaults to `0`/`0` for Meta Developer Mode).
+2. *(Optional)* Pre-fill `gemini.api.key`, `mwdat.application.id`, and `mwdat.client.token` in `local.properties` (defaults to `0`/`0` for Meta Developer Mode). These IDs are written into string resources so Android does not coerce `"0"` to an Integer and `MetaWearablesConfig` can read them.
 3. Install on your Android phone (`./gradlew installDebug`), open the app:
    - Tap the **Settings** icon (top-right) and paste your **Gemini API Key** (choose model `gemini-2.5-flash-native-audio-preview-12-2025`, `gemini-3.1-flash-live-preview`, or `gemini-3.8-live`).
    - Tap the **Glasses** icon (top-right) -> **Register with Meta AI** -> **Request Glasses Camera Permission** (or tap **Enable Mock Ray-Ban Meta (Phone Camera)** to test immediately without physical glasses).
-   - Tap **Go Live** and start talking to Gemini about what you see!
+   - Tap **Go Live** and start talking to Gemini about what you see, or tap **Meet** for camera-only Meeting Preview.
 
 ## Voice-Triggered Live Capture (3 Ways)
 
@@ -68,6 +69,50 @@ app/src/main/java/com/metagemini/live/
    - Say **"Hey Gemini"**, **"Start live capture"**, **"Go live"**, **"Look at this"**, or your own custom wake phrase from Settings — the app chimes, cleanly hands off the mic to `VoiceAudioEngine`, and starts high-fidelity live glasses streaming + Gemini Live automatically.
 3. **In-Conversation Voice Commands (Gemini Live Function Calling)**
    - While live with Gemini, say naturally: *"Take a closer high-res photo"* (`capture_high_res_photo`), *"Pause the camera"* / *"Turn the camera back on"* (`set_video_streaming`), or *"Stop live capture"* (`stop_live_session`).
+
+## Meeting Preview on macOS (Mode A + Mode B)
+
+Use this path when you want to share the glasses POV in Zoom / Meet / Teams with lower latency than the Gemini Live HUD.
+
+1. Pair the phone to the Mac over USB and enable USB debugging.
+2. On the phone, tap **Meet**. Meeting Preview starts **only** the glasses camera:
+   - no Gemini Live connection
+   - no Bluetooth HFP/SCO microphone routing (use Mac audio for the meeting)
+   - no Gemini JPEG encode / upload
+3. Default preset is **MEDIUM 504×896 @ 24 FPS**. Tap the screen, then the quality chip to switch to **HIGH 720×1280 @ 30 FPS**.
+
+### Mode A — share the phone preview window
+
+```bash
+./scripts/mac-rayban-view.sh --scrcpy
+# optional: keep the phone panel dark
+./scripts/mac-rayban-view.sh --scrcpy --turn-screen-off
+```
+
+Share the `Ray-Ban Meeting Preview` window in the meeting app.
+
+### Mode B — USB elementary stream (`adb forward` + `ffplay` / OBS)
+
+DAT SDK 1.2.0 can deliver the glasses camera as compressed HEVC (`StreamConfiguration.compressVideo = true`). Meeting Preview requests that path and **passthrough-forwards Annex-B HEVC** to `127.0.0.1:18554` with no phone-side re-encode. That is the lowest-latency USB option that `ffplay` and OBS can open directly. If the stream falls back to decoded YUV (MockDeviceKit), the phone encodes low-latency H.264 instead and the overlay shows `H.264`.
+
+On the phone: Meeting Preview → tap screen → **USB Stream**. The foreground service + WakeLock keep the camera and localhost server running if the app backgrounds or the screen turns off.
+
+```bash
+./scripts/mac-rayban-view.sh --stream
+# Mock / H.264 fallback:
+./scripts/mac-rayban-view.sh --stream --h264
+```
+
+Manual equivalent:
+
+```bash
+adb forward tcp:18554 tcp:18554
+ffplay -fflags nobuffer -flags low_delay -framedrop -probesize 32 -analyzeduration 0 -f hevc -i tcp://127.0.0.1:18554
+```
+
+OBS Studio: add a **Media Source**, uncheck **Local File**, set Input to `tcp://127.0.0.1:18554`, and set Input Format to `hevc` (or `h264` for the YUV fallback).
+
+The server binds to localhost only. macOS reaches it through USB `adb forward`, not Wi-Fi.
 
 ## Production / Release Attestation
 
