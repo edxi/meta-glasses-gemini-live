@@ -22,6 +22,7 @@ import com.metagemini.live.MainActivity
 class LiveSessionService : Service() {
 
     private var wakeLock: PowerManager.WakeLock? = null
+    private var sessionMode: String = MODE_GEMINI
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -37,6 +38,7 @@ class LiveSessionService : Service() {
             return START_NOT_STICKY
         }
 
+        sessionMode = intent?.getStringExtra(EXTRA_MODE) ?: MODE_GEMINI
         val notification = buildNotification()
         if (!promoteToForeground(notification)) {
             Log.w(TAG, "Unable to promote LiveSessionService to foreground; stopping service")
@@ -55,7 +57,8 @@ class LiveSessionService : Service() {
     }
 
     private fun promoteToForeground(notification: Notification): Boolean {
-        val hasMic = ContextCompat.checkSelfPermission(
+        val wantsMicrophone = sessionMode != MODE_MEETING
+        val hasMic = wantsMicrophone && ContextCompat.checkSelfPermission(
             this,
             Manifest.permission.RECORD_AUDIO,
         ) == PackageManager.PERMISSION_GRANTED
@@ -125,7 +128,7 @@ class LiveSessionService : Service() {
             "Gemini Live Session",
             NotificationManager.IMPORTANCE_LOW,
         ).apply {
-            description = "Keeps Meta Glasses Gemini Live active when the screen is off"
+            description = "Keeps Meta Glasses sessions active when the screen is off"
             setShowBadge(false)
         }
         manager.createNotificationChannel(channel)
@@ -142,9 +145,16 @@ class LiveSessionService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
+        val meeting = sessionMode == MODE_MEETING
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("Gemini Live Session Active")
-            .setContentText("Voice & glasses connection active with screen off")
+            .setContentTitle(if (meeting) "Meeting Preview Active" else "Gemini Live Session Active")
+            .setContentText(
+                if (meeting) {
+                    "Glasses camera preview / USB stream stays up with screen off"
+                } else {
+                    "Voice & glasses connection active with screen off"
+                },
+            )
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -196,10 +206,15 @@ class LiveSessionService : Service() {
         private const val ACTION_STOP = "com.metagemini.live.action.STOP_LIVE_SESSION"
         private const val WAKE_LOCK_TAG = "MetaGeminiLive:LiveSessionWakeLock"
         private const val WAKE_LOCK_TIMEOUT_MS = 4L * 60L * 60L * 1000L
+        const val EXTRA_MODE = "session_mode"
+        const val MODE_GEMINI = "gemini"
+        const val MODE_MEETING = "meeting"
 
-        fun start(context: Context) {
+        fun start(context: Context, mode: String = MODE_GEMINI) {
             val appContext = context.applicationContext
-            val intent = Intent(appContext, LiveSessionService::class.java).setAction(ACTION_START)
+            val intent = Intent(appContext, LiveSessionService::class.java)
+                .setAction(ACTION_START)
+                .putExtra(EXTRA_MODE, mode)
             runCatching {
                 ContextCompat.startForegroundService(appContext, intent)
             }.onFailure { err ->

@@ -29,6 +29,19 @@ import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
+enum class GlassesSessionMode {
+    GEMINI_LIVE,
+    MEETING_PREVIEW,
+}
+
+data class CompressedHevcFrame(
+    val data: ByteArray,
+    val width: Int,
+    val height: Int,
+    val presentationTimeUs: Long,
+    val isCodecConfig: Boolean,
+)
+
 data class GlassesStreamSnapshot(
     val registrationState: RegistrationState = RegistrationState.UNAVAILABLE,
     val connectedDeviceCount: Int = 0,
@@ -56,6 +69,8 @@ data class GlassesStreamSnapshot(
  */
 class GlassesSessionManager(
     private val onGeminiFrameJpeg: (ByteArray) -> Unit,
+    private val onCompressedHevcFrame: (CompressedHevcFrame) -> Unit = {},
+    private val onMeetingYuvFrame: (ByteArray, Int, Int, Long) -> Unit = { _, _, _, _ -> },
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
@@ -97,6 +112,12 @@ class GlassesSessionManager(
 
     @Volatile
     var sendVideoToGeminiEnabled: Boolean = true
+
+    @Volatile
+    var sessionMode: GlassesSessionMode = GlassesSessionMode.GEMINI_LIVE
+
+    @Volatile
+    var compressVideo: Boolean = false
 
     init {
         scope.launch {
@@ -214,6 +235,7 @@ class GlassesSessionManager(
         val config = StreamConfiguration(
             videoQuality = videoQuality,
             frameRate = streamFrameRate,
+            compressVideo = compressVideo,
         )
         activeSession.addCamera(config).fold(
             onSuccess = { addedCamera ->
@@ -262,7 +284,16 @@ class GlassesSessionManager(
         }
     }
 
+    fun restartStreaming() {
+        stopStreaming()
+        startStreaming()
+    }
+
     private fun processVideoFrame(frame: VideoFrame) {
+        if (sessionMode == GlassesSessionMode.MEETING_PREVIEW) {
+            processMeetingPreviewFrame(frame)
+            return
+        }
         if (!isDecodingFrame.compareAndSet(false, true)) return
         try {
             val now = System.currentTimeMillis()
@@ -294,30 +325,70 @@ class GlassesSessionManager(
                 }
             }
 
-            if (fpsWindowStartMs == 0L) {
-                fpsWindowStartMs = now
-            }
-            fpsFrameCount++
-            val elapsed = now - fpsWindowStartMs
-            if (elapsed >= 1000L) {
-                val fps = fpsFrameCount * 1000f / elapsed.toFloat()
-                fpsWindowStartMs = now
-                fpsFrameCount = 0
-                _snapshot.value = _snapshot.value.copy(
-                    frameWidth = frame.width,
-                    frameHeight = frame.height,
-                    measuredFps = fps,
-                )
-            } else if (_snapshot.value.frameWidth != frame.width || _snapshot.value.frameHeight != frame.height) {
-                _snapshot.value = _snapshot.value.copy(
-                    frameWidth = frame.width,
-                    frameHeight = frame.height,
-                )
-            }
+            updateFps(now, frame.width, frame.height)
         } catch (t: Throwable) {
             Log.w(TAG, "Frame decode error: ${t.message}")
         } finally {
             isDecodingFrame.set(false)
+        }
+    }
+
+    private fun processMeetingPreviewFrame(frame: VideoFrame) {
+        try {
+            val now = System.currentTimeMillis()
+            if (frame.isCompressed) {
+                val bytes = VideoFrameConverter.copyBufferBytes(frame.buffer)
+                if (bytes.isNotEmpty()) {
+                    onCompressedHevcFrame(
+                        CompressedHevcFrame(
+                            data = bytes,
+                            width = frame.width,
+                            height = frame.height,
+                            presentationTimeUs = frame.presentationTimeUs,
+                            isCodecConfig = frame.isCodecConfig,
+                        ),
+                    )
+                }
+            } else {
+                val i420 = VideoFrameConverter.copyBufferBytes(frame.buffer)
+                onMeetingYuvFrame(i420, frame.width, frame.height, frame.presentationTimeUs)
+                if (isDecodingFrame.compareAndSet(false, true)) {
+                    try {
+                        val preview = VideoFrameConverter.i420ToArgbBitmap(i420, frame.width, frame.height)
+                        if (preview != null) {
+                            _previewBitmap.value = preview
+                        }
+                    } finally {
+                        isDecodingFrame.set(false)
+                    }
+                }
+            }
+            updateFps(now, frame.width, frame.height)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Meeting preview frame error: ${t.message}")
+        }
+    }
+
+    private fun updateFps(now: Long, width: Int, height: Int) {
+        if (fpsWindowStartMs == 0L) {
+            fpsWindowStartMs = now
+        }
+        fpsFrameCount++
+        val elapsed = now - fpsWindowStartMs
+        if (elapsed >= 1000L) {
+            val fps = fpsFrameCount * 1000f / elapsed.toFloat()
+            fpsWindowStartMs = now
+            fpsFrameCount = 0
+            _snapshot.value = _snapshot.value.copy(
+                frameWidth = width,
+                frameHeight = height,
+                measuredFps = fps,
+            )
+        } else if (_snapshot.value.frameWidth != width || _snapshot.value.frameHeight != height) {
+            _snapshot.value = _snapshot.value.copy(
+                frameWidth = width,
+                frameHeight = height,
+            )
         }
     }
 
@@ -386,6 +457,7 @@ class GlassesSessionManager(
 
         fpsWindowStartMs = 0L
         fpsFrameCount = 0
+        _previewBitmap.value = null
         _snapshot.value = _snapshot.value.copy(
             sessionState = DeviceSessionState.STOPPED,
             streamState = StreamState.STOPPED,

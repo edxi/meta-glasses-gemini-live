@@ -66,8 +66,31 @@ class SettingsRepository(context: Context) {
         prefs.edit().putInt(KEY_GLASSES_FPS, fps).apply()
     }
 
+    fun loadMeetingVideoQuality(): VideoQuality {
+        val name = prefs.getString(KEY_MEETING_QUALITY, VideoQuality.MEDIUM.name)
+        return VideoQuality.entries.firstOrNull { it.name == name } ?: VideoQuality.MEDIUM
+    }
+
+    fun saveMeetingVideoQuality(quality: VideoQuality) {
+        prefs.edit().putString(KEY_MEETING_QUALITY, quality.name).apply()
+    }
+
+    fun loadMeetingStreamFps(): Int {
+        return prefs.getInt(KEY_MEETING_FPS, DEFAULT_MEETING_STREAM_FPS)
+    }
+
+    fun saveMeetingStreamFps(fps: Int) {
+        prefs.edit().putInt(KEY_MEETING_FPS, fps).apply()
+    }
+
+    fun loadUsbStreamPort(): Int {
+        return prefs.getInt(KEY_USB_STREAM_PORT, DEFAULT_USB_STREAM_PORT)
+    }
+
     companion object {
         const val DEFAULT_GLASSES_STREAM_FPS = 15
+        const val DEFAULT_MEETING_STREAM_FPS = 24
+        const val DEFAULT_USB_STREAM_PORT = 18554
 
         private const val KEY_API_KEY = "gemini_api_key"
         private const val KEY_MODEL = "gemini_model"
@@ -80,5 +103,8 @@ class SettingsRepository(context: Context) {
         private const val KEY_SYSTEM_INSTRUCTION = "system_instruction"
         private const val KEY_GLASSES_QUALITY = "glasses_video_quality"
         private const val KEY_GLASSES_FPS = "glasses_stream_fps"
+        private const val KEY_MEETING_QUALITY = "meeting_video_quality"
+        private const val KEY_MEETING_FPS = "meeting_stream_fps"
+        private const val KEY_USB_STREAM_PORT = "usb_stream_port"
     }
 }

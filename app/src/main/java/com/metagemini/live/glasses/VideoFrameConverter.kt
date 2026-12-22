@@ -52,6 +52,34 @@ object VideoFrameConverter {
     }
 
     /**
+     * Fast I420 -> ARGB_8888 conversion for Meeting Preview fallback when the DAT stream
+     * delivers decoded YUV instead of compressed HEVC. Avoids the JPEG encode/decode round-trip.
+     */
+    fun i420ToArgbBitmap(i420: ByteArray, width: Int, height: Int): Bitmap? {
+        val frameSize = width * height
+        val required = frameSize * 3 / 2
+        if (width <= 0 || height <= 0 || i420.size < required) return null
+        val argb = IntArray(frameSize)
+        val uOffset = frameSize
+        val vOffset = frameSize + frameSize / 4
+        var out = 0
+        for (row in 0 until height) {
+            val uvRow = (row / 2) * (width / 2)
+            for (col in 0 until width) {
+                val y = i420[row * width + col].toInt() and 0xFF
+                val uvIndex = uvRow + (col / 2)
+                val u = (i420[uOffset + uvIndex].toInt() and 0xFF) - 128
+                val v = (i420[vOffset + uvIndex].toInt() and 0xFF) - 128
+                val r = (y + ((359 * v) shr 8)).coerceIn(0, 255)
+                val g = (y - ((88 * u + 183 * v) shr 8)).coerceIn(0, 255)
+                val b = (y + ((454 * u) shr 8)).coerceIn(0, 255)
+                argb[out++] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+            }
+        }
+        return Bitmap.createBitmap(argb, width, height, Bitmap.Config.ARGB_8888)
+    }
+
+    /**
      * Computes aspect-ratio-preserving target dimensions capped at [maxDimension] on the longest
      * edge, returning the original dimensions unchanged when already within bounds.
      */

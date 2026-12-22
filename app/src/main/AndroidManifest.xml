@@ -30,13 +30,14 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.MetaGlassesGeminiLive">
 
-        <!-- Meta Wearables DAT SDK attestation metadata (0/0 for Developer Mode) -->
+        <!-- Meta Wearables DAT SDK attestation metadata (0/0 for Developer Mode).
+             Referenced as string resources so Android does not coerce "0" to Integer. -->
         <meta-data
             android:name="com.meta.wearable.mwdat.APPLICATION_ID"
-            android:value="${mwdat_application_id}" />
+            android:value="@string/mwdat_application_id" />
         <meta-data
             android:name="com.meta.wearable.mwdat.CLIENT_TOKEN"
-            android:value="${mwdat_client_token}" />
+            android:value="@string/mwdat_client_token" />
 
         <service
             android:name=".service.LiveSessionService"

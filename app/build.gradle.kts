@@ -19,7 +19,7 @@ val defaultGeminiApiKey = localProps.getProperty("gemini.api.key", "")
 
 android {
     namespace = "com.metagemini.live"
-    compileSdk = 35
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "com.metagemini.live"
@@ -30,10 +30,12 @@ android {
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
-        manifestPlaceholders["mwdat_application_id"] = mwdatAppId
-        manifestPlaceholders["mwdat_client_token"] = mwdatClientToken
+        // String resources keep Developer Mode "0" from being coerced to Integer in the manifest.
+        resValue("string", "mwdat_application_id", mwdatAppId)
+        resValue("string", "mwdat_client_token", mwdatClientToken)
 
         buildConfigField("String", "DEFAULT_GEMINI_API_KEY", "\"$defaultGeminiApiKey\"")
+        buildConfigField("int", "DEFAULT_USB_STREAM_PORT", "18554")
     }
 
     buildTypes {

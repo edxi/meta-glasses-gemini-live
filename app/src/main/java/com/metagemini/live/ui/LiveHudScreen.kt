@@ -86,6 +86,7 @@ fun LiveHudScreen(
     uiState: LiveUiState,
     previewBitmap: Bitmap?,
     onStartLive: () -> Unit,
+    onStartMeetingPreview: () -> Unit,
     onStopLive: () -> Unit,
     onToggleVoiceStandby: () -> Unit,
     onToggleMute: () -> Unit,
@@ -486,6 +487,24 @@ fun LiveHudScreen(
                             fontWeight = FontWeight.Bold,
                             fontSize = 15.sp,
                         )
+                    }
+
+                    if (!uiState.isSessionActive) {
+                        Button(
+                            onClick = onStartMeetingPreview,
+                            shape = RoundedCornerShape(24.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = Color(0xFF0F766E),
+                                contentColor = Color.White,
+                            ),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
+                        ) {
+                            Text(
+                                text = "Meet",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp,
+                            )
+                        }
                     }
 
                     // High-Res Snapshot to Gemini
