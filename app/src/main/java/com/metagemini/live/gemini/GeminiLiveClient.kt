@@ -15,8 +15,12 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 enum class GeminiConnectionState {
@@ -24,6 +28,7 @@ enum class GeminiConnectionState {
     CONNECTING,
     CONFIGURING,
     READY,
+    RECONNECTING,
     ERROR,
 }
 
@@ -43,6 +48,11 @@ class GeminiLiveClient(
         .pingInterval(20, TimeUnit.SECONDS)
         .build()
 
+    private val reconnectExecutor: ScheduledExecutorService =
+        Executors.newSingleThreadScheduledExecutor { runnable ->
+            Thread(runnable, "GeminiReconnect").apply { isDaemon = true }
+        }
+
     private val _connectionState = MutableStateFlow(GeminiConnectionState.DISCONNECTED)
     val connectionState: StateFlow<GeminiConnectionState> = _connectionState.asStateFlow()
 
@@ -57,8 +67,16 @@ class GeminiLiveClient(
 
     @Volatile
     private var webSocket: WebSocket? = null
+
+    @Volatile
+    private var activeConfig: GeminiLiveConfig? = null
+
+    @Volatile
+    private var pendingReconnect: ScheduledFuture<*>? = null
+
     private val setupComplete = AtomicBoolean(false)
     private val isClosingIntentionally = AtomicBoolean(false)
+    private val reconnectAttempt = AtomicInteger(0)
     private val audioSentCount = AtomicLong(0)
     private val videoSentCount = AtomicLong(0)
     private val audioRecvCount = AtomicLong(0)
@@ -75,14 +93,31 @@ class GeminiLiveClient(
         }
 
         disconnect()
+        activeConfig = config
         isClosingIntentionally.set(false)
+        reconnectAttempt.set(0)
         setupComplete.set(false)
         audioSentCount.set(0)
         videoSentCount.set(0)
         audioRecvCount.set(0)
         _stats.value = GeminiStreamStats()
         _lastError.value = null
-        _connectionState.value = GeminiConnectionState.CONNECTING
+
+        openWebSocket(config)
+    }
+
+    private fun openWebSocket(config: GeminiLiveConfig) {
+        if (isClosingIntentionally.get()) return
+        val trimmedKey = config.apiKey.trim()
+        if (trimmedKey.isEmpty()) return
+
+        cancelPendingReconnect()
+        setupComplete.set(false)
+        _connectionState.value = if (reconnectAttempt.get() > 0) {
+            GeminiConnectionState.RECONNECTING
+        } else {
+            GeminiConnectionState.CONNECTING
+        }
 
         val url = GeminiLiveProtocol.buildWebSocketUrl(trimmedKey)
         val request = Request.Builder().url(url).build()
@@ -120,8 +155,9 @@ class GeminiLiveClient(
                     setupComplete.set(false)
                     webSocket = null
                     if (!isClosingIntentionally.get() && code != 1000) {
-                        _lastError.value = "Gemini session closed ($code): ${reason.ifBlank { "connection ended" }}"
-                        _connectionState.value = GeminiConnectionState.ERROR
+                        scheduleReconnectOrFail(
+                            "Gemini session closed ($code): ${reason.ifBlank { "connection ended" }}",
+                        )
                     } else {
                         _connectionState.value = GeminiConnectionState.DISCONNECTED
                     }
@@ -141,11 +177,59 @@ class GeminiLiveClient(
                         append(t.message ?: t.javaClass.simpleName)
                     }
                     Log.e(TAG, "WebSocket failure: $detail", t)
-                    _lastError.value = "Gemini connection failed: $detail"
-                    _connectionState.value = GeminiConnectionState.ERROR
+                    val isNonRetryableClientError = httpCode != null &&
+                        httpCode in 400..499 &&
+                        httpCode != 408 &&
+                        httpCode != 429
+                    if (isNonRetryableClientError) {
+                        _lastError.value = "Gemini connection failed: $detail"
+                        _connectionState.value = GeminiConnectionState.ERROR
+                    } else {
+                        scheduleReconnectOrFail("Gemini connection failed: $detail")
+                    }
                 }
             },
         )
+    }
+
+    private fun scheduleReconnectOrFail(errorMessage: String) {
+        val config = activeConfig
+        if (isClosingIntentionally.get() || config == null) {
+            _connectionState.value = GeminiConnectionState.DISCONNECTED
+            return
+        }
+
+        val attempt = reconnectAttempt.incrementAndGet()
+        if (attempt > MAX_RECONNECT_ATTEMPTS) {
+            Log.e(TAG, "Exhausted $MAX_RECONNECT_ATTEMPTS reconnect attempts: $errorMessage")
+            _lastError.value = errorMessage
+            _connectionState.value = GeminiConnectionState.ERROR
+            return
+        }
+
+        val delayMs = 1000L shl (attempt - 1).coerceAtMost(4)
+        Log.w(TAG, "Scheduling Gemini reconnect attempt $attempt/$MAX_RECONNECT_ATTEMPTS in ${delayMs}ms ($errorMessage)")
+        _lastError.value = "Reconnecting ($attempt/$MAX_RECONNECT_ATTEMPTS)..."
+        _connectionState.value = GeminiConnectionState.RECONNECTING
+
+        cancelPendingReconnect()
+        if (!reconnectExecutor.isShutdown) {
+            pendingReconnect = reconnectExecutor.schedule(
+                {
+                    if (!isClosingIntentionally.get() && activeConfig === config) {
+                        openWebSocket(config)
+                    }
+                },
+                delayMs,
+                TimeUnit.MILLISECONDS,
+            )
+        }
+    }
+
+    private fun cancelPendingReconnect() {
+        val pending = pendingReconnect
+        pendingReconnect = null
+        pending?.cancel(false)
     }
 
     private fun handleIncomingJson(rawJson: String) {
@@ -157,6 +241,8 @@ class GeminiLiveClient(
             when (event) {
                 is GeminiServerEvent.SetupComplete -> {
                     setupComplete.set(true)
+                    reconnectAttempt.set(0)
+                    _lastError.value = null
                     _connectionState.value = GeminiConnectionState.READY
                     Log.i(TAG, "Gemini Live setup complete; ready for real-time audio & video")
                 }
@@ -238,6 +324,9 @@ class GeminiLiveClient(
 
     fun disconnect() {
         isClosingIntentionally.set(true)
+        cancelPendingReconnect()
+        activeConfig = null
+        reconnectAttempt.set(0)
         setupComplete.set(false)
         val existing = webSocket
         webSocket = null
@@ -247,6 +336,7 @@ class GeminiLiveClient(
 
     fun release() {
         disconnect()
+        reconnectExecutor.shutdownNow()
         httpClient.dispatcher.executorService.shutdown()
         httpClient.connectionPool.evictAll()
     }
@@ -261,5 +351,6 @@ class GeminiLiveClient(
 
     companion object {
         private const val TAG = "GeminiLiveClient"
+        private const val MAX_RECONNECT_ATTEMPTS = 5
     }
 }

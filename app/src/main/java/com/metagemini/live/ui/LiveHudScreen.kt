@@ -655,6 +655,7 @@ private fun GeminiStatusPill(
     val (label, color) = when {
         isModelSpeaking -> "Gemini Speaking" to Color(0xFFA78BFA)
         geminiState == GeminiConnectionState.READY -> "Gemini Live" to Color(0xFF60A5FA)
+        geminiState == GeminiConnectionState.RECONNECTING -> "Reconnecting..." to Color(0xFFFBBF24)
         geminiState == GeminiConnectionState.CONNECTING ||
             geminiState == GeminiConnectionState.CONFIGURING -> "Connecting..." to Color(0xFFFBBF24)
         geminiState == GeminiConnectionState.ERROR -> "Gemini Error" to Color(0xFFF87171)

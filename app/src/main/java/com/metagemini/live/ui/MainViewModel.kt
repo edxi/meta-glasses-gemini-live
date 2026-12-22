@@ -23,6 +23,7 @@ import com.metagemini.live.glasses.GlassesSessionManager
 import com.metagemini.live.glasses.GlassesStreamSnapshot
 import com.metagemini.live.glasses.MockDeviceUiState
 import com.metagemini.live.glasses.MockGlassesController
+import com.metagemini.live.service.LiveSessionService
 import com.metagemini.live.voice.HandsFreeTriggerState
 import com.metagemini.live.voice.HandsFreeVoiceTrigger
 import com.metagemini.live.voice.VoiceInvocationCoordinator
@@ -63,6 +64,7 @@ data class LiveUiState(
         get() = geminiState == GeminiConnectionState.CONNECTING ||
             geminiState == GeminiConnectionState.CONFIGURING ||
             geminiState == GeminiConnectionState.READY ||
+            geminiState == GeminiConnectionState.RECONNECTING ||
             glasses.isStreaming ||
             isAudioRunning
 }
@@ -518,6 +520,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(bannerMessage = null) }
         glassesManager.clearError()
 
+        // 0. Start foreground service + partial wake lock so screen-off won't kill mic or sockets
+        LiveSessionService.start(getApplication())
+
         // 1. Route voice audio through paired Meta glasses (Bluetooth HFP/SCO) or phone fallback
         bluetoothAudioRouter.startVoiceRouting()
 
@@ -542,6 +547,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun stopLiveSession() {
+        LiveSessionService.stop(getApplication())
         voiceEngine.stop()
         geminiClient.disconnect()
         glassesManager.stopStreaming()
@@ -611,6 +617,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         super.onCleared()
+        LiveSessionService.stop(getApplication())
         VoiceInvocationCoordinator.onLaunchAppRequested = null
         handsFreeTrigger.release()
         voiceEngine.release()
