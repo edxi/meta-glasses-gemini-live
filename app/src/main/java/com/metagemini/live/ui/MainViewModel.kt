@@ -23,10 +23,12 @@ import com.metagemini.live.glasses.CompressedHevcFrame
 import com.metagemini.live.glasses.GlassesSessionManager
 import com.metagemini.live.glasses.GlassesSessionMode
 import com.metagemini.live.glasses.GlassesStreamSnapshot
+import com.metagemini.live.glasses.HevcParameterSetCollector
 import com.metagemini.live.glasses.HevcPreviewDecoder
 import com.metagemini.live.glasses.MockDeviceUiState
 import com.metagemini.live.glasses.MockGlassesController
 import com.metagemini.live.service.LiveSessionService
+import com.metagemini.live.streaming.AvcParameterSetCollector
 import com.metagemini.live.streaming.UsbStreamSnapshot
 import com.metagemini.live.streaming.UsbVideoStreamServer
 import com.metagemini.live.streaming.YuvH264Encoder
@@ -36,6 +38,7 @@ import com.metagemini.live.voice.VoiceInvocationCoordinator
 import com.metagemini.live.voice.VoiceInvocationStatus
 import com.metagemini.live.voice.VoiceTriggerAction
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -94,7 +97,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private lateinit var glassesManager: GlassesSessionManager
     private lateinit var handsFreeTrigger: HandsFreeVoiceTrigger
     private val hevcPreviewDecoder = HevcPreviewDecoder()
+    private val meetingHevcCsd = HevcParameterSetCollector()
+    private val meetingAvcCsd = AvcParameterSetCollector()
     private var usbStreamServer: UsbVideoStreamServer? = null
+    private var usbSnapshotJob: Job? = null
     private var yuvH264Encoder: YuvH264Encoder? = null
 
     private val _uiState = MutableStateFlow(
@@ -204,6 +210,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             glassesManager.snapshot.collect { snap ->
                 _uiState.update { it.copy(glasses = snap) }
+            }
+        }
+        viewModelScope.launch {
+            LiveSessionService.foregroundStartError.collect { error ->
+                if (!error.isNullOrBlank() && _uiState.value.meetingPreviewActive) {
+                    _uiState.update { it.copy(bannerMessage = error) }
+                    stopMeetingPreview()
+                }
             }
         }
         viewModelScope.launch {
@@ -541,6 +555,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun reportMeetingPreviewPermissionDenied() {
+        _uiState.update {
+            it.copy(bannerMessage = "Bluetooth permission is required for Meeting Preview.")
+        }
+    }
+
     fun startMeetingPreview() {
         val state = _uiState.value
         if (state.meetingPreviewActive) return
@@ -557,7 +577,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         glassesManager.videoQuality = state.meetingVideoQuality
         glassesManager.streamFrameRate = state.meetingStreamFps
 
-        LiveSessionService.start(getApplication(), LiveSessionService.MODE_MEETING)
+        if (!LiveSessionService.start(getApplication(), LiveSessionService.MODE_MEETING)) {
+            _uiState.update {
+                it.copy(bannerMessage = "Bluetooth permission is required for Meeting Preview.")
+            }
+            return
+        }
+        meetingHevcCsd.reset()
+        meetingAvcCsd.reset()
         val (width, height) = meetingPreviewSize(state.meetingVideoQuality)
         hevcPreviewDecoder.start(width, height)
         _uiState.update { it.copy(meetingPreviewActive = true, bannerMessage = null) }
@@ -576,6 +603,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun stopMeetingPreview() {
         stopUsbStream()
         hevcPreviewDecoder.stop()
+        meetingHevcCsd.reset()
+        meetingAvcCsd.reset()
         glassesManager.stopStreaming()
         glassesManager.sessionMode = GlassesSessionMode.GEMINI_LIVE
         glassesManager.compressVideo = false
@@ -603,10 +632,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             glassesManager.videoQuality = quality
             glassesManager.streamFrameRate = fps
             glassesManager.compressVideo = true
-            hevcPreviewDecoder.stop()
+            meetingHevcCsd.reset()
+            meetingAvcCsd.reset()
             val (width, height) = meetingPreviewSize(quality)
-            hevcPreviewDecoder.start(width, height)
-            glassesManager.restartStreaming()
+            hevcPreviewDecoder.resetForRestart(width, height)
+            viewModelScope.launch {
+                glassesManager.restartStreamingAwaitingStop()
+            }
         }
     }
 
@@ -629,9 +661,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             return
         }
+        meetingHevcCsd.complete()?.let { server.seedHevcCsd(it) }
+        meetingAvcCsd.complete()?.let { server.seedAvcCsd(it) }
         usbStreamServer = server
         _uiState.update { it.copy(usbStreamEnabled = true, usbStream = server.snapshot.value) }
-        viewModelScope.launch {
+        usbSnapshotJob?.cancel()
+        usbSnapshotJob = viewModelScope.launch {
             server.snapshot.collect { snap ->
                 _uiState.update { it.copy(usbStream = snap, usbStreamEnabled = snap.isRunning) }
             }
@@ -639,6 +674,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun stopUsbStream() {
+        usbSnapshotJob?.cancel()
+        usbSnapshotJob = null
         yuvH264Encoder?.stop()
         yuvH264Encoder = null
         usbStreamServer?.stop()
@@ -652,6 +689,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun handleMeetingHevcFrame(frame: CompressedHevcFrame) {
+        meetingHevcCsd.offer(frame.data)
         hevcPreviewDecoder.decode(frame.data, frame.presentationTimeUs, frame.isCodecConfig)
         usbStreamServer?.offerHevc(frame.data, frame.isCodecConfig)
     }
@@ -659,6 +697,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun handleMeetingYuvFrame(i420: ByteArray, width: Int, height: Int, presentationTimeUs: Long) {
         val server = usbStreamServer ?: return
         val encoder = yuvH264Encoder ?: YuvH264Encoder { encoded, isConfig ->
+            meetingAvcCsd.offer(encoded)
             server.offerH264(encoded, isConfig)
         }.also { yuvH264Encoder = it }
         encoder.encodeI420(i420, width, height, presentationTimeUs)
@@ -722,6 +761,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun stopLiveSession() {
+        if (_uiState.value.meetingPreviewActive) {
+            stopMeetingPreview()
+            return
+        }
         LiveSessionService.stop(getApplication())
         voiceEngine.stop()
         geminiClient.disconnect()

@@ -69,6 +69,15 @@ class HevcNalParserTest {
         assertFalse(UsbVideoStreamServer.looksLikeAvcIdr(p))
     }
 
+    @Test
+    fun `avc collector caches SPS and PPS`() {
+        val collector = com.metagemini.live.streaming.AvcParameterSetCollector()
+        collector.offer(byteArrayOf(0, 0, 0, 1, 0x67, 0x11))
+        assertTrue(collector.complete() == null)
+        collector.offer(byteArrayOf(0, 0, 0, 1, 0x68, 0x11))
+        assertNotNull(collector.complete())
+    }
+
     private fun annexBNal(type: Int, header: Int): ByteArray {
         val nalHeader = ((type shl 1) and 0x7E) or (header and 0x81)
         return byteArrayOf(0, 0, 0, 1, nalHeader.toByte(), 0x01)

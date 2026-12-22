@@ -1,25 +1,30 @@
 package com.metagemini.live.glasses
 
 import android.media.MediaCodec
+import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Process
 import android.util.Log
 import android.view.Surface
 import java.nio.ByteBuffer
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Low-latency HEVC decoder that renders DAT compressed frames directly to a [Surface].
- * Presentation pacing is intentionally omitted so Meeting Preview stays as close to live as possible.
+ * All MediaCodec work is confined to a dedicated HandlerThread.
  */
 class HevcPreviewDecoder {
 
     private val started = AtomicBoolean(false)
     private val queue = LinkedBlockingQueue<QueuedFrame>(8)
+    private val csdCollector = HevcParameterSetCollector()
 
     @Volatile
     private var codec: MediaCodec? = null
@@ -37,19 +42,32 @@ class HevcPreviewDecoder {
     private var handler: Handler? = null
     private var configured = false
     private var sawKeyframe = false
-    private val csdCollector = HevcParameterSetCollector()
+    private var lastSps: ByteArray? = null
+    private var usingSoftwareFallback = false
 
     fun setSurface(newSurface: Surface?) {
-        surface = newSurface
-        if (newSurface == null) {
-            stopCodec()
+        val decoderHandler = handler
+        if (decoderHandler == null) {
+            surface = newSurface
+            return
+        }
+        decoderHandler.post {
+            surface = newSurface
+            if (newSurface == null) {
+                stopCodecOnDecoderThread()
+            } else {
+                drainOnDecoderThread()
+            }
         }
     }
 
     fun start(requestedWidth: Int, requestedHeight: Int) {
         width = requestedWidth.coerceAtLeast(16)
         height = requestedHeight.coerceAtLeast(16)
-        if (!started.compareAndSet(false, true)) return
+        if (!started.compareAndSet(false, true)) {
+            handler?.post { drainOnDecoderThread() }
+            return
+        }
         val handlerThread = HandlerThread("HevcPreviewDecoder", Process.THREAD_PRIORITY_DISPLAY)
         handlerThread.start()
         thread = handlerThread
@@ -60,6 +78,7 @@ class HevcPreviewDecoder {
         if (!started.get() || accessUnit.isEmpty()) return
         val annexB = HevcNalParser.normalizeToAnnexB(accessUnit)
         csdCollector.offer(annexB)
+        maybeHandleSpsChange(annexB)
         val frame = QueuedFrame(
             data = annexB,
             presentationTimeUs = presentationTimeUs,
@@ -73,29 +92,67 @@ class HevcPreviewDecoder {
             queue.poll()
             queue.offer(frame)
         }
-        handler?.post { drain() }
+        handler?.post { drainOnDecoderThread() }
+    }
+
+    fun resetForRestart(requestedWidth: Int, requestedHeight: Int) {
+        stop()
+        start(requestedWidth, requestedHeight)
     }
 
     fun stop() {
         started.set(false)
-        handler?.removeCallbacksAndMessages(null)
+        val decoderHandler = handler
+        val decoderThread = thread
         queue.clear()
-        stopCodec()
-        thread?.quitSafely()
+        if (decoderHandler != null) {
+            val done = CountDownLatch(1)
+            decoderHandler.post {
+                queue.clear()
+                stopCodecOnDecoderThread()
+                csdCollector.reset()
+                lastSps = null
+                sawKeyframe = false
+                usingSoftwareFallback = false
+                done.countDown()
+            }
+            runCatching { done.await(750, TimeUnit.MILLISECONDS) }
+        } else {
+            csdCollector.reset()
+        }
+        decoderThread?.quitSafely()
         thread = null
         handler = null
-        csdCollector.reset()
-        sawKeyframe = false
+        surface = null
     }
 
-    private fun drain() {
+    private fun maybeHandleSpsChange(annexB: ByteArray) {
+        var sps: ByteArray? = null
+        HevcNalParser.forEachNalUnit(annexB) { start, type, end ->
+            if (type == HevcNalParser.NAL_SPS) {
+                sps = annexB.copyOfRange(start, end)
+            }
+        }
+        val nextSps = sps ?: return
+        val previous = lastSps
+        lastSps = nextSps
+        if (previous != null && !previous.contentEquals(nextSps)) {
+            handler?.post {
+                Log.i(TAG, "HEVC SPS changed; reconfiguring preview decoder")
+                stopCodecOnDecoderThread()
+                drainOnDecoderThread()
+            }
+        }
+    }
+
+    private fun drainOnDecoderThread() {
         if (!started.get()) return
         val outputSurface = surface ?: return
         if (!outputSurface.isValid) return
 
         if (!configured) {
             val csd = csdCollector.complete() ?: return
-            if (!configureCodec(outputSurface, csd)) return
+            if (!configureCodecOnDecoderThread(outputSurface, csd)) return
         }
 
         val mediaCodec = codec ?: return
@@ -109,7 +166,7 @@ class HevcPreviewDecoder {
                 mediaCodec.dequeueInputBuffer(0)
             } catch (t: Throwable) {
                 Log.w(TAG, "dequeueInputBuffer failed: ${t.message}")
-                resetCodec()
+                handleDecoderFailure()
                 return
             }
             if (inputIndex < 0) break
@@ -117,6 +174,11 @@ class HevcPreviewDecoder {
             try {
                 val input = mediaCodec.getInputBuffer(inputIndex) ?: continue
                 input.clear()
+                if (frame.data.size > input.capacity()) {
+                    Log.w(TAG, "Dropping HEVC frame larger than decoder input buffer (${frame.data.size} > ${input.capacity()})")
+                    mediaCodec.queueInputBuffer(inputIndex, 0, 0, 0, 0)
+                    continue
+                }
                 input.put(frame.data)
                 var flags = 0
                 if (frame.isCodecConfig) flags = flags or MediaCodec.BUFFER_FLAG_CODEC_CONFIG
@@ -131,7 +193,7 @@ class HevcPreviewDecoder {
                 if (frame.isKeyframe) sawKeyframe = true
             } catch (t: Throwable) {
                 Log.w(TAG, "queueInputBuffer failed: ${t.message}")
-                resetCodec()
+                handleDecoderFailure()
                 return
             }
         }
@@ -145,7 +207,7 @@ class HevcPreviewDecoder {
                 mediaCodec.dequeueOutputBuffer(info, 0)
             } catch (t: Throwable) {
                 Log.w(TAG, "dequeueOutputBuffer failed: ${t.message}")
-                resetCodec()
+                handleDecoderFailure()
                 return
             }
             when {
@@ -157,67 +219,80 @@ class HevcPreviewDecoder {
                         Log.w(TAG, "releaseOutputBuffer failed: ${t.message}")
                     }
                 }
-                outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> Unit
+                outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                    val format = mediaCodec.outputFormat
+                    val newWidth = format.getInteger(MediaFormat.KEY_WIDTH)
+                    val newHeight = format.getInteger(MediaFormat.KEY_HEIGHT)
+                    if (newWidth > 0 && newHeight > 0 && (newWidth != width || newHeight != height)) {
+                        Log.i(TAG, "Decoder output format changed to ${newWidth}x$newHeight")
+                        width = newWidth
+                        height = newHeight
+                    }
+                }
                 else -> return
             }
         }
     }
 
-    private fun configureCodec(outputSurface: Surface, csd: ByteArray): Boolean {
-        return try {
-            val mediaCodec = createDecoder()
-            val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, width, height)
-            format.setByteBuffer("csd-0", ByteBuffer.wrap(csd))
-            format.setInteger(MediaFormat.KEY_FRAME_RATE, 30)
-            format.setInteger(MediaFormat.KEY_PRIORITY, 0)
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
-                format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+    private fun configureCodecOnDecoderThread(outputSurface: Surface, csd: ByteArray): Boolean {
+        val candidates = decoderCandidates()
+        for (candidate in candidates) {
+            try {
+                val mediaCodec = if (candidate != null) {
+                    MediaCodec.createByCodecName(candidate)
+                } else {
+                    MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_HEVC)
+                }
+                val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, width, height)
+                format.setByteBuffer("csd-0", ByteBuffer.wrap(csd))
+                format.setInteger(MediaFormat.KEY_FRAME_RATE, 30)
+                format.setInteger(MediaFormat.KEY_PRIORITY, 0)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                }
+                mediaCodec.configure(format, outputSurface, null, 0)
+                mediaCodec.start()
+                codec = mediaCodec
+                configured = true
+                sawKeyframe = false
+                Log.i(TAG, "Using HEVC decoder ${candidate ?: mediaCodec.name}")
+                return true
+            } catch (t: Throwable) {
+                Log.w(TAG, "HEVC decoder ${candidate ?: "default"} failed: ${t.message}")
+                stopCodecOnDecoderThread()
             }
-            mediaCodec.configure(format, outputSurface, null, 0)
-            mediaCodec.start()
-            codec = mediaCodec
-            configured = true
-            sawKeyframe = false
-            true
-        } catch (t: Throwable) {
-            Log.e(TAG, "Failed to configure HEVC preview decoder", t)
-            stopCodec()
-            false
         }
+        return false
     }
 
-    private fun createDecoder(): MediaCodec {
+    private fun decoderCandidates(): List<String?> {
         val mime = MediaFormat.MIMETYPE_VIDEO_HEVC
-        val infos = MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos
-        val hardware = infos.firstOrNull { info ->
-            !info.isEncoder &&
-                !info.isSoftwareOnly &&
-                info.name !in BLOCKED_DECODERS &&
-                info.supportedTypes.any { it.equals(mime, ignoreCase = true) }
+        val infos = MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos.filter { info ->
+            !info.isEncoder && info.supportedTypes.any { it.equals(mime, ignoreCase = true) }
         }
-        if (hardware != null) {
-            Log.i(TAG, "Using HEVC decoder ${hardware.name}")
-            return MediaCodec.createByCodecName(hardware.name)
-        }
-        val software = infos.firstOrNull { info ->
-            !info.isEncoder &&
-                info.isSoftwareOnly &&
-                info.supportedTypes.any { it.equals(mime, ignoreCase = true) }
-        }
-        return if (software != null) {
-            Log.i(TAG, "Using software HEVC decoder ${software.name}")
-            MediaCodec.createByCodecName(software.name)
+        val hardware = infos.filter { info -> isHardwareDecoder(info) }.map { it.name }
+        val software = infos.filter { info -> !isHardwareDecoder(info) }.map { it.name }
+        val ordered = if (usingSoftwareFallback) software + hardware else hardware + software
+        return ordered.distinct() + listOf(null)
+    }
+
+    private fun isHardwareDecoder(info: MediaCodecInfo): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            info.isHardwareAccelerated
         } else {
-            MediaCodec.createDecoderByType(mime)
+            !info.isSoftwareOnly
         }
     }
 
-    private fun resetCodec() {
-        stopCodec()
-        sawKeyframe = false
+    private fun handleDecoderFailure() {
+        if (!usingSoftwareFallback) {
+            usingSoftwareFallback = true
+            Log.w(TAG, "Falling back to software HEVC decoder")
+        }
+        stopCodecOnDecoderThread()
     }
 
-    private fun stopCodec() {
+    private fun stopCodecOnDecoderThread() {
         configured = false
         val mediaCodec = codec
         codec = null
@@ -236,7 +311,5 @@ class HevcPreviewDecoder {
 
     companion object {
         private const val TAG = "HevcPreviewDecoder"
-        // Known-bad HEVC decoders on some MediaTek/Exynos devices; skip them when possible.
-        private val BLOCKED_DECODERS = setOf("OMX.Exynos.hevc.dec", "c2.mtk.hevc.decoder")
     }
 }

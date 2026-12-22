@@ -2,11 +2,18 @@ package com.metagemini.live.streaming
 
 import com.metagemini.live.glasses.HevcNalParser
 
+enum class UsbStreamCodec {
+    HEVC,
+    AVC,
+}
+
 /**
  * Per-client join logic for a raw HEVC/H.264 Annex-B TCP stream.
- * A newly connected Mac player must receive codec config, then wait for a keyframe.
+ * Codec config is injected by the server first; this gate then waits for a keyframe.
  */
-class UsbStreamClientGate {
+class UsbStreamClientGate(
+    private val codec: UsbStreamCodec = UsbStreamCodec.HEVC,
+) {
     @Volatile
     var waitingForKeyframe: Boolean = true
         private set
@@ -17,16 +24,30 @@ class UsbStreamClientGate {
 
     fun shouldSend(frame: ByteArray, isCodecConfig: Boolean, isKeyframe: Boolean): Boolean {
         if (frame.isEmpty()) return false
-        if (isCodecConfig || HevcNalParser.extractParameterSets(frame) != null &&
-            !HevcNalParser.containsIrap(frame)
-        ) {
+        if (isCodecConfig || isParameterSetOnly(frame)) {
             return true
         }
         if (waitingForKeyframe) {
-            if (!isKeyframe && !HevcNalParser.containsIrap(frame)) return false
+            if (!isKeyframe && !isKeyframeFrame(frame)) return false
             waitingForKeyframe = false
         }
         return true
+    }
+
+    private fun isParameterSetOnly(frame: ByteArray): Boolean {
+        return when (codec) {
+            UsbStreamCodec.HEVC ->
+                HevcNalParser.extractParameterSets(frame) != null && !HevcNalParser.containsIrap(frame)
+            UsbStreamCodec.AVC ->
+                AvcNalParser.extractSpsPps(frame) != null && !AvcNalParser.containsIdr(frame)
+        }
+    }
+
+    private fun isKeyframeFrame(frame: ByteArray): Boolean {
+        return when (codec) {
+            UsbStreamCodec.HEVC -> HevcNalParser.containsIrap(frame)
+            UsbStreamCodec.AVC -> AvcNalParser.containsIdr(frame)
+        }
     }
 }
 

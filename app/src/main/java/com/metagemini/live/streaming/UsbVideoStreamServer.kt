@@ -11,31 +11,35 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Localhost-only Annex-B elementary stream server for macOS ffplay / OBS via `adb forward`.
  *
- * Real glasses Meeting Preview feeds compressed HEVC with zero re-encoding. YUV fallback
- * (mock camera) feeds hardware H.264. Clients may connect, drop, and reconnect without
- * affecting the glasses camera session.
+ * Each client has a bounded outbound queue drained by its own writer thread so a slow
+ * Mac player cannot stall the DAT camera collector or other clients.
  */
 class UsbVideoStreamServer(
     private val port: Int = UsbStreamSnapshot.DEFAULT_USB_STREAM_PORT,
 ) {
     private val running = AtomicBoolean(false)
-    private val executor = Executors.newCachedThreadPool { runnable ->
-        Thread(runnable, "UsbVideoStream").apply { isDaemon = true }
-    }
     private val clients = CopyOnWriteArrayList<Client>()
     private val framesSent = AtomicLong(0)
-    private val csdCollector = HevcParameterSetCollector()
+    private val hevcCsdCollector = HevcParameterSetCollector()
+    private val avcCsdCollector = AvcParameterSetCollector()
 
     @Volatile
-    private var codecLabel: String = "HEVC"
+    private var codec: UsbStreamCodec = UsbStreamCodec.HEVC
+
+    @Volatile
+    private var executor: ExecutorService = newExecutor()
 
     @Volatile
     private var serverSocket: ServerSocket? = null
@@ -43,8 +47,17 @@ class UsbVideoStreamServer(
     private val _snapshot = MutableStateFlow(UsbStreamSnapshot(port = port))
     val snapshot: StateFlow<UsbStreamSnapshot> = _snapshot.asStateFlow()
 
+    val boundPort: Int
+        get() = serverSocket?.localPort ?: port
+
+    val boundAddress: InetAddress?
+        get() = serverSocket?.inetAddress
+
     fun start(): Result<Unit> {
         if (!running.compareAndSet(false, true)) return Result.success(Unit)
+        if (executor.isShutdown) {
+            executor = newExecutor()
+        }
         return try {
             val socket = ServerSocket()
             socket.reuseAddress = true
@@ -52,7 +65,7 @@ class UsbVideoStreamServer(
             serverSocket = socket
             publish()
             executor.execute { acceptLoop(socket) }
-            Log.i(TAG, "USB video stream listening on 127.0.0.1:$port")
+            logInfo("USB video stream listening on 127.0.0.1:${socket.localPort}")
             Result.success(Unit)
         } catch (t: Throwable) {
             running.set(false)
@@ -70,24 +83,51 @@ class UsbVideoStreamServer(
         serverSocket = null
         clients.forEach { it.closeQuietly() }
         clients.clear()
-        csdCollector.reset()
+        hevcCsdCollector.reset()
+        avcCsdCollector.reset()
         framesSent.set(0)
+        executor.shutdownNow()
+        runCatching { executor.awaitTermination(500, TimeUnit.MILLISECONDS) }
         publish()
     }
 
+    fun seedHevcCsd(csd: ByteArray) {
+        if (csd.isEmpty()) return
+        hevcCsdCollector.offer(csd)
+        codec = UsbStreamCodec.HEVC
+    }
+
+    fun seedAvcCsd(csd: ByteArray) {
+        if (csd.isEmpty()) return
+        avcCsdCollector.offer(csd)
+        codec = UsbStreamCodec.AVC
+    }
+
+    fun currentHevcCsd(): ByteArray? = hevcCsdCollector.complete()
+
+    fun currentAvcCsd(): ByteArray? = avcCsdCollector.complete()
+
     fun offerHevc(accessUnit: ByteArray, isCodecConfig: Boolean) {
         if (!running.get() || accessUnit.isEmpty()) return
-        codecLabel = "HEVC"
+        codec = UsbStreamCodec.HEVC
         val annexB = HevcNalParser.normalizeToAnnexB(accessUnit)
-        csdCollector.offer(annexB)
-        val keyframe = HevcNalParser.containsIrap(annexB)
-        broadcast(annexB, isCodecConfig = isCodecConfig, isKeyframe = keyframe)
+        hevcCsdCollector.offer(annexB)
+        broadcast(
+            annexB,
+            isCodecConfig = isCodecConfig,
+            isKeyframe = HevcNalParser.containsIrap(annexB),
+        )
     }
 
     fun offerH264(accessUnit: ByteArray, isCodecConfig: Boolean) {
         if (!running.get() || accessUnit.isEmpty()) return
-        codecLabel = "H.264"
-        broadcast(accessUnit, isCodecConfig = isCodecConfig, isKeyframe = isCodecConfig || looksLikeAvcIdr(accessUnit))
+        codec = UsbStreamCodec.AVC
+        avcCsdCollector.offer(accessUnit)
+        broadcast(
+            accessUnit,
+            isCodecConfig = isCodecConfig,
+            isKeyframe = isCodecConfig || AvcNalParser.containsIdr(accessUnit),
+        )
     }
 
     private fun acceptLoop(socket: ServerSocket) {
@@ -96,20 +136,31 @@ class UsbVideoStreamServer(
                 val clientSocket = socket.accept()
                 clientSocket.tcpNoDelay = true
                 clientSocket.keepAlive = true
-                val client = Client(clientSocket)
-                clients += client
-                csdCollector.complete()?.let { csd ->
-                    client.write(csd)
+                clientSocket.soTimeout = CLIENT_WRITE_TIMEOUT_MS
+                val client = Client(clientSocket, codec)
+                val csd = currentCsd()
+                if (csd != null) {
+                    client.enqueue(csd)
                 }
+                client.armKeyframeGate()
+                client.startWriter()
+                clients += client
                 publish()
-                Log.i(TAG, "USB stream client connected (${clients.size})")
+                logInfo("USB stream client connected (${clients.size})")
             } catch (io: IOException) {
                 if (running.get()) {
-                    Log.w(TAG, "USB stream accept failed: ${io.message}")
+                    logWarn("USB stream accept failed: ${io.message}")
                 }
             } catch (t: Throwable) {
-                Log.w(TAG, "USB stream accept error: ${t.message}")
+                logWarn("USB stream accept error: ${t.message}")
             }
+        }
+    }
+
+    private fun currentCsd(): ByteArray? {
+        return when (codec) {
+            UsbStreamCodec.HEVC -> hevcCsdCollector.complete()
+            UsbStreamCodec.AVC -> avcCsdCollector.complete()
         }
     }
 
@@ -117,84 +168,113 @@ class UsbVideoStreamServer(
         if (clients.isEmpty()) return
         val stale = mutableListOf<Client>()
         clients.forEach { client ->
-            val sent = client.offer(frame, isCodecConfig, isKeyframe)
-            if (!sent) stale += client
+            if (!client.offer(frame, isCodecConfig, isKeyframe)) {
+                stale += client
+            }
         }
         if (stale.isNotEmpty()) {
             stale.forEach { client ->
                 client.closeQuietly()
                 clients.remove(client)
             }
-            publish()
         } else {
             framesSent.incrementAndGet()
-            publish()
         }
+        publish()
     }
 
     private fun publish() {
         _snapshot.value = UsbStreamSnapshot(
             isRunning = running.get(),
-            port = port,
+            port = boundPort,
             clientCount = clients.size,
-            codecLabel = codecLabel,
+            codecLabel = if (codec == UsbStreamCodec.AVC) "H.264" else "HEVC",
             framesSent = framesSent.get(),
             lastError = _snapshot.value.lastError.takeIf { !running.get() },
         )
     }
 
-    private inner class Client(private val socket: Socket) {
-        private val gate = UsbStreamClientGate()
-        private val lock = Any()
+    private inner class Client(
+        private val socket: Socket,
+        codec: UsbStreamCodec,
+    ) {
+        private val gate = UsbStreamClientGate(codec)
+        private val queue = ArrayBlockingQueue<ByteArray>(CLIENT_QUEUE_CAPACITY)
+        private val alive = AtomicBoolean(true)
+        private var writer: Thread? = null
 
-        fun offer(frame: ByteArray, isCodecConfig: Boolean, isKeyframe: Boolean): Boolean {
-            if (!gate.shouldSend(frame, isCodecConfig, isKeyframe)) return true
-            return write(frame)
+        fun armKeyframeGate() {
+            gate.onClientConnected()
         }
 
-        fun write(frame: ByteArray): Boolean {
-            synchronized(lock) {
-                return try {
-                    val output = socket.getOutputStream()
+        fun startWriter() {
+            writer = Thread({ writerLoop() }, "UsbClientWriter").apply {
+                isDaemon = true
+                start()
+            }
+        }
+
+        fun offer(frame: ByteArray, isCodecConfig: Boolean, isKeyframe: Boolean): Boolean {
+            if (!alive.get()) return false
+            if (!gate.shouldSend(frame, isCodecConfig, isKeyframe)) return true
+            return enqueue(frame)
+        }
+
+        fun enqueue(frame: ByteArray): Boolean {
+            if (!alive.get()) return false
+            if (queue.offer(frame)) return true
+            queue.poll()
+            if (queue.offer(frame)) return true
+            closeQuietly()
+            return false
+        }
+
+        private fun writerLoop() {
+            try {
+                val output = socket.getOutputStream()
+                while (alive.get() && running.get()) {
+                    val frame = queue.poll(200, TimeUnit.MILLISECONDS) ?: continue
                     output.write(frame)
                     output.flush()
-                    true
-                } catch (_: Throwable) {
-                    false
                 }
+            } catch (_: SocketTimeoutException) {
+                logWarn("USB client write timed out; dropping client")
+            } catch (_: Throwable) {
+                // Client disconnected.
+            } finally {
+                closeQuietly()
+                clients.remove(this)
+                publish()
             }
         }
 
         fun closeQuietly() {
+            alive.set(false)
+            queue.clear()
             runCatching { socket.close() }
+            writer?.interrupt()
         }
     }
 
     companion object {
         private const val TAG = "UsbVideoStreamServer"
+        private const val CLIENT_QUEUE_CAPACITY = 12
+        private const val CLIENT_WRITE_TIMEOUT_MS = 1500
 
-        fun looksLikeAvcIdr(data: ByteArray): Boolean {
-            var i = 0
-            while (i + 4 < data.size) {
-                val start3 = data[i] == 0.toByte() && data[i + 1] == 0.toByte() && data[i + 2] == 1.toByte()
-                val start4 = i + 4 < data.size &&
-                    data[i] == 0.toByte() && data[i + 1] == 0.toByte() &&
-                    data[i + 2] == 0.toByte() && data[i + 3] == 1.toByte()
-                val headerIndex = when {
-                    start4 -> i + 4
-                    start3 -> i + 3
-                    else -> {
-                        i++
-                        continue
-                    }
-                }
-                if (headerIndex < data.size) {
-                    val nalType = data[headerIndex].toInt() and 0x1F
-                    if (nalType == 5) return true
-                }
-                i = headerIndex
+        fun looksLikeAvcIdr(data: ByteArray): Boolean = AvcNalParser.containsIdr(data)
+
+        private fun newExecutor(): ExecutorService {
+            return Executors.newCachedThreadPool { runnable ->
+                Thread(runnable, "UsbVideoStream").apply { isDaemon = true }
             }
-            return false
+        }
+
+        private fun logInfo(message: String) {
+            runCatching { Log.i(TAG, message) }
+        }
+
+        private fun logWarn(message: String) {
+            runCatching { Log.w(TAG, message) }
         }
     }
 }

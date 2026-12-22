@@ -76,8 +76,16 @@ class MainActivity : ComponentActivity() {
 
                 val meetingPermissionsLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.RequestMultiplePermissions(),
-                ) {
-                    viewModel.startMeetingPreview()
+                ) { results ->
+                    val bluetoothGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+                        results[Manifest.permission.BLUETOOTH_CONNECT] == true ||
+                        hasPermission(Manifest.permission.BLUETOOTH_CONNECT)
+                    if (bluetoothGranted) {
+                        viewModel.startMeetingPreview()
+                    } else {
+                        viewModel.dismissBanner()
+                        viewModel.reportMeetingPreviewPermissionDenied()
+                    }
                 }
 
                 // Runtime permissions launcher for Hands-Free Voice Standby mode

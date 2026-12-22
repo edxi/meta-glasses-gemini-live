@@ -42,11 +42,13 @@ class LiveSessionService : Service() {
         val notification = buildNotification()
         if (!promoteToForeground(notification)) {
             Log.w(TAG, "Unable to promote LiveSessionService to foreground; stopping service")
+            _foregroundStartError.value = "Could not keep Meeting Preview / Live session running in the foreground. Allow Bluetooth and notifications, then retry."
             releaseWakeLock()
             stopSelf()
             return START_NOT_STICKY
         }
 
+        _foregroundStartError.value = null
         acquireWakeLock()
         return START_NOT_STICKY
     }
@@ -210,16 +212,31 @@ class LiveSessionService : Service() {
         const val MODE_GEMINI = "gemini"
         const val MODE_MEETING = "meeting"
 
-        fun start(context: Context, mode: String = MODE_GEMINI) {
+        private val _foregroundStartError = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
+        val foregroundStartError: kotlinx.coroutines.flow.StateFlow<String?> = _foregroundStartError
+
+        fun start(context: Context, mode: String = MODE_GEMINI): Boolean {
             val appContext = context.applicationContext
+            if (mode == MODE_MEETING &&
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                ContextCompat.checkSelfPermission(
+                    appContext,
+                    Manifest.permission.BLUETOOTH_CONNECT,
+                ) != PackageManager.PERMISSION_GRANTED
+            ) {
+                _foregroundStartError.value = "Bluetooth permission is required for Meeting Preview."
+                return false
+            }
             val intent = Intent(appContext, LiveSessionService::class.java)
                 .setAction(ACTION_START)
                 .putExtra(EXTRA_MODE, mode)
-            runCatching {
+            return runCatching {
                 ContextCompat.startForegroundService(appContext, intent)
+                true
             }.onFailure { err ->
                 Log.e(TAG, "Failed to start LiveSessionService", err)
-            }
+                _foregroundStartError.value = err.message ?: "Failed to start foreground service"
+            }.getOrDefault(false)
         }
 
         fun stop(context: Context) {

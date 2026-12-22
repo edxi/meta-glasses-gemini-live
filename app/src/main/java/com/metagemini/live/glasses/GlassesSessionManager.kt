@@ -25,7 +25,9 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -82,6 +84,9 @@ class GlassesSessionManager(
 
     @Volatile
     private var session: DeviceSession? = null
+
+    @Volatile
+    private var stoppingSession: DeviceSession? = null
 
     @Volatile
     private var camera: Camera? = null
@@ -289,6 +294,18 @@ class GlassesSessionManager(
         startStreaming()
     }
 
+    suspend fun restartStreamingAwaitingStop(timeoutMs: Long = 2500L) {
+        val stopping = session ?: stoppingSession
+        stopStreaming()
+        if (stopping != null) {
+            withTimeoutOrNull(timeoutMs) {
+                stopping.state.first { it == DeviceSessionState.STOPPED }
+            }
+        }
+        stoppingSession = null
+        startStreaming()
+    }
+
     private fun processVideoFrame(frame: VideoFrame) {
         if (sessionMode == GlassesSessionMode.MEETING_PREVIEW) {
             processMeetingPreviewFrame(frame)
@@ -452,6 +469,7 @@ class GlassesSessionManager(
         sessionJobs.forEach { it.cancel() }
         sessionJobs.clear()
 
+        stoppingSession = activeSession
         runCatching { activeCamera?.stop() }
         runCatching { activeSession?.stop() }
 
