@@ -41,6 +41,9 @@ data class GeminiStreamStats(
 class GeminiLiveClient(
     private val onAudioOutputPcm24k: (ByteArray) -> Unit,
     private val onInterrupted: () -> Unit,
+    private val buildSocketUrl: (apiKey: String) -> String = { apiKey ->
+        GeminiLiveProtocol.buildWebSocketUrl(apiKey)
+    },
 ) {
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -119,7 +122,7 @@ class GeminiLiveClient(
             GeminiConnectionState.CONNECTING
         }
 
-        val url = GeminiLiveProtocol.buildWebSocketUrl(trimmedKey)
+        val url = buildSocketUrl(trimmedKey)
         val request = Request.Builder().url(url).build()
 
         webSocket = httpClient.newWebSocket(

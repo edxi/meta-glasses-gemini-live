@@ -67,32 +67,43 @@ class MediaFrameSampler(
             return null
         }
 
-        val now = frame.capturedAtMs
-        val shouldEncode = when (caps.videoSamplingMode) {
-            VideoSamplingMode.NONE -> false
-            VideoSamplingMode.ON_DEMAND_KEYFRAMES -> keyframeRequested.compareAndSet(true, false)
-            VideoSamplingMode.THROTTLED_JPEG -> {
-                val interval = caps.minFrameIntervalMs
-                val last = lastSentMs.get()
-                (last == 0L || now - last >= interval) && lastSentMs.compareAndSet(last, now)
-            }
-        }
-        if (!shouldEncode) return null
         if (!encoding.compareAndSet(false, true)) return null
 
         return try {
-            val jpeg = encodeJpeg(frame, caps)
-            if (jpeg == null || jpeg.isEmpty()) {
+            val activeCaps = capabilitiesRef.get()
+            if (!videoEnabled.get() || activeCaps.videoSamplingMode == VideoSamplingMode.NONE) {
+                return null
+            }
+            val now = frame.capturedAtMs
+            val shouldEncode = when (activeCaps.videoSamplingMode) {
+                VideoSamplingMode.NONE -> false
+                VideoSamplingMode.ON_DEMAND_KEYFRAMES -> keyframeRequested.get()
+                VideoSamplingMode.THROTTLED_JPEG -> {
+                    val interval = activeCaps.minFrameIntervalMs
+                    val last = lastSentMs.get()
+                    last == 0L || now - last >= interval
+                }
+            }
+            if (!shouldEncode) {
                 null
             } else {
-                lastSentFrameKb = ((jpeg.size + 512) / 1024).coerceAtLeast(1)
-                VideoFramePayload(
-                    jpegBytes = jpeg,
-                    width = frame.width,
-                    height = frame.height,
-                    capturedAtMs = now,
-                    isKeyframe = caps.videoSamplingMode == VideoSamplingMode.ON_DEMAND_KEYFRAMES,
-                )
+                val jpeg = encodeJpeg(frame, activeCaps)
+                if (jpeg == null || jpeg.isEmpty()) {
+                    null
+                } else {
+                    lastSentMs.set(now)
+                    if (activeCaps.videoSamplingMode == VideoSamplingMode.ON_DEMAND_KEYFRAMES) {
+                        keyframeRequested.set(false)
+                    }
+                    lastSentFrameKb = ((jpeg.size + 512) / 1024).coerceAtLeast(1)
+                    VideoFramePayload(
+                        jpegBytes = jpeg,
+                        width = frame.width,
+                        height = frame.height,
+                        capturedAtMs = now,
+                        isKeyframe = activeCaps.videoSamplingMode == VideoSamplingMode.ON_DEMAND_KEYFRAMES,
+                    )
+                }
             }
         } catch (t: Throwable) {
             Log.w(TAG, "JPEG sample failed: ${t.message}")

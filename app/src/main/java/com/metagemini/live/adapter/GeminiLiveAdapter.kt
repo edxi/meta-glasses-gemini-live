@@ -3,6 +3,7 @@ package com.metagemini.live.adapter
 import com.metagemini.live.gemini.GeminiConnectionState
 import com.metagemini.live.gemini.GeminiLiveClient
 import com.metagemini.live.gemini.GeminiLiveConfig
+import com.metagemini.live.gemini.GeminiLiveProtocol
 import com.metagemini.live.gemini.GeminiServerEvent
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -24,6 +25,9 @@ import java.util.ArrayDeque
  */
 class GeminiLiveAdapter(
     initialConfig: GeminiLiveConfig = GeminiLiveConfig(),
+    buildSocketUrl: (apiKey: String) -> String = { apiKey ->
+        GeminiLiveProtocol.buildWebSocketUrl(apiKey)
+    },
 ) : AiBackendAdapter {
 
     override val backendId: BackendId = BackendId.GEMINI_LIVE
@@ -52,6 +56,11 @@ class GeminiLiveAdapter(
 
     private val transcriptLock = Any()
     private val recentTranscript = ArrayDeque<String>(MAX_TRANSCRIPT_LINES)
+    private val errorEmitLock = Any()
+    private var lastEmittedError: String? = null
+
+    @Volatile
+    private var released = false
 
     private val client = GeminiLiveClient(
         onAudioOutputPcm24k = { pcm24k ->
@@ -60,6 +69,7 @@ class GeminiLiveAdapter(
         onInterrupted = {
             emit(AdapterEvent.Interrupted)
         },
+        buildSocketUrl = buildSocketUrl,
     )
 
     private var collectJobs: List<Job> = emptyList()
@@ -71,13 +81,20 @@ class GeminiLiveAdapter(
                     val mapped = mapState(state)
                     _connectionState.value = mapped
                     emit(AdapterEvent.StateChanged(mapped))
+                    if (mapped == AdapterConnectionState.ERROR) {
+                        emitErrorIfNeeded(client.lastError.value)
+                    } else if (mapped == AdapterConnectionState.READY) {
+                        synchronized(errorEmitLock) { lastEmittedError = null }
+                    }
                 }
             },
             scope.launch {
                 client.lastError.collect { error ->
                     _lastError.value = error
-                    if (!error.isNullOrBlank() && client.connectionState.value == GeminiConnectionState.ERROR) {
-                        emit(AdapterEvent.Error(error))
+                    if (client.connectionState.value == GeminiConnectionState.ERROR ||
+                        _connectionState.value == AdapterConnectionState.ERROR
+                    ) {
+                        emitErrorIfNeeded(error)
                     }
                 }
             },
@@ -153,6 +170,7 @@ class GeminiLiveAdapter(
     override fun sendAudioStreamEnd(): Boolean = client.sendAudioStreamEnd()
 
     override fun release() {
+        released = true
         collectJobs.forEach { it.cancel() }
         collectJobs = emptyList()
         client.release()
@@ -209,7 +227,17 @@ class GeminiLiveAdapter(
         }
     }
 
+    private fun emitErrorIfNeeded(error: String?) {
+        if (error.isNullOrBlank()) return
+        synchronized(errorEmitLock) {
+            if (lastEmittedError == error) return
+            lastEmittedError = error
+        }
+        emit(AdapterEvent.Error(error))
+    }
+
     private fun emit(event: AdapterEvent) {
+        if (released) return
         _events.tryEmit(event)
     }
 
