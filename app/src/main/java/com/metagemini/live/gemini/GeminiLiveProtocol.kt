@@ -1,5 +1,6 @@
 package com.metagemini.live.gemini
 
+import com.metagemini.live.hermes.HermesBridgeClient
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
@@ -32,6 +33,9 @@ object GeminiLiveProtocol {
     const val TOOL_CAPTURE_HIGH_RES_PHOTO = "capture_high_res_photo"
     const val TOOL_SET_VIDEO_STREAMING = "set_video_streaming"
     const val TOOL_STOP_LIVE_SESSION = "stop_live_session"
+    const val TOOL_ASK_HERMES = HermesBridgeClient.TOOL_ASK_HERMES
+    const val TOOL_STEER_HERMES = HermesBridgeClient.TOOL_STEER_HERMES
+    const val TOOL_CANCEL_HERMES = HermesBridgeClient.TOOL_CANCEL_HERMES
 
     private const val BASE_WS_ENDPOINT =
         "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
@@ -64,19 +68,43 @@ object GeminiLiveProtocol {
             )
         }
 
-        if (config.enableVoiceTools) {
-            setup.put("tools", buildGlassesToolsArray())
+        val tools = buildToolsArray(config)
+        if (tools != null) {
+            setup.put("tools", tools)
         }
 
-        if (config.systemInstruction.isNotBlank()) {
-            val parts = JSONArray().put(JSONObject().put("text", config.systemInstruction.trim()))
+        val systemInstruction = effectiveSystemInstruction(config)
+        if (systemInstruction.isNotBlank()) {
+            val parts = JSONArray().put(JSONObject().put("text", systemInstruction))
             setup.put("systemInstruction", JSONObject().put("parts", parts))
         }
 
         return JSONObject().put("setup", setup).toString()
     }
 
-    private fun buildGlassesToolsArray(): JSONArray {
+    fun effectiveSystemInstruction(config: GeminiLiveConfig): String {
+        val base = config.systemInstruction.trim()
+        if (!config.isHermesBridgeEnabled) return base
+        return if (base.isBlank()) {
+            GeminiLiveConfig.HERMES_DELEGATION_GUIDANCE
+        } else {
+            "$base ${GeminiLiveConfig.HERMES_DELEGATION_GUIDANCE}"
+        }
+    }
+
+    private fun buildToolsArray(config: GeminiLiveConfig): JSONArray? {
+        val declarations = JSONArray()
+        if (config.enableVoiceTools) {
+            appendGlassesTools(declarations)
+        }
+        if (config.isHermesBridgeEnabled) {
+            appendHermesTools(declarations)
+        }
+        if (declarations.length() == 0) return null
+        return JSONArray().put(JSONObject().put("functionDeclarations", declarations))
+    }
+
+    private fun appendGlassesTools(declarations: JSONArray) {
         val capturePhotoDecl = JSONObject()
             .put("name", TOOL_CAPTURE_HIGH_RES_PHOTO)
             .put(
@@ -113,12 +141,71 @@ object GeminiLiveProtocol {
                 "Ends the live glasses camera and voice session when the user asks to stop live capture or end the session.",
             )
 
-        val declarations = JSONArray()
+        declarations
             .put(capturePhotoDecl)
             .put(setVideoDecl)
             .put(stopSessionDecl)
+    }
 
-        return JSONArray().put(JSONObject().put("functionDeclarations", declarations))
+    private fun appendHermesTools(declarations: JSONArray) {
+        val askDecl = JSONObject()
+            .put("name", TOOL_ASK_HERMES)
+            .put(
+                "description",
+                "Hand the user's question or request to Hermes, the full agent with tools, the user's files, accounts, apps and memory, which answers it.",
+            )
+            .put(
+                "parameters",
+                JSONObject()
+                    .put("type", "OBJECT")
+                    .put(
+                        "properties",
+                        JSONObject().put(
+                            "request",
+                            JSONObject()
+                                .put("type", "STRING")
+                                .put(
+                                    "description",
+                                    "The user's whole request restated completely: every name, number, constraint and correction they gave, not just their last words.",
+                                ),
+                        ),
+                    )
+                    .put("required", JSONArray().put("request")),
+            )
+
+        val steerDecl = JSONObject()
+            .put("name", TOOL_STEER_HERMES)
+            .put(
+                "description",
+                "Change, extend or redirect the task Hermes is already working on instead of starting a new one.",
+            )
+            .put(
+                "parameters",
+                JSONObject()
+                    .put("type", "OBJECT")
+                    .put(
+                        "properties",
+                        JSONObject().put(
+                            "message",
+                            JSONObject()
+                                .put("type", "STRING")
+                                .put("description", "The user's change, restated completely."),
+                        ),
+                    )
+                    .put("required", JSONArray().put("message")),
+            )
+
+        val cancelDecl = JSONObject()
+            .put("name", TOOL_CANCEL_HERMES)
+            .put(
+                "description",
+                "Stop the task Hermes is working on, only when the user wants it stopped with nothing in its place.",
+            )
+
+        declarations
+            .put(askDecl)
+            .put(steerDecl)
+            .put(cancelDecl)
     }
 
     fun buildToolResponseMessage(
@@ -130,11 +217,18 @@ object GeminiLiveProtocol {
         val responseObj = JSONObject()
             .put("status", status)
             .put("message", message)
+        return buildToolResponseMessage(callId, toolName, responseObj)
+    }
 
+    fun buildToolResponseMessage(
+        callId: String,
+        toolName: String,
+        response: JSONObject,
+    ): String {
         val fnResponse = JSONObject()
             .put("id", callId)
             .put("name", toolName)
-            .put("response", responseObj)
+            .put("response", response)
 
         val toolResponse = JSONObject()
             .put("functionResponses", JSONArray().put(fnResponse))

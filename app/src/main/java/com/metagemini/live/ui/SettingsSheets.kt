@@ -63,6 +63,9 @@ fun GeminiSettingsSheet(
     var mediaResolution by remember(config) { mutableStateOf(config.mediaResolution) }
     var customWakePhrase by remember(config) { mutableStateOf(config.customWakePhrase) }
     var systemInstruction by remember(config) { mutableStateOf(config.systemInstruction) }
+    var hermesBridgeUrl by remember(config) { mutableStateOf(config.hermesBridgeUrl) }
+    var hermesBridgeToken by remember(config) { mutableStateOf(config.hermesBridgeToken) }
+    var showHermesToken by remember { mutableStateOf(false) }
     var selectedQuality by remember(videoQuality) { mutableStateOf(videoQuality) }
     var selectedGlassesFps by remember(glassesStreamFps) { mutableStateOf(glassesStreamFps) }
 
@@ -241,6 +244,43 @@ fun GeminiSettingsSheet(
                 modifier = Modifier.fillMaxWidth(),
             )
 
+            Text(
+                "Hermes Tool Bridge (Optional)",
+                color = Color(0xFFD1D5DB),
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 13.sp,
+            )
+            Text(
+                "Leave the URL blank to keep Gemini Live standalone. When a valid http:// or https:// URL is saved, Gemini can delegate computer, file, and agent tasks to Hermes.",
+                color = Color(0xFF9CA3AF),
+                fontSize = 12.sp,
+                lineHeight = 16.sp,
+            )
+            OutlinedTextField(
+                value = hermesBridgeUrl,
+                onValueChange = { hermesBridgeUrl = it },
+                label = { Text("Hermes Bridge URL") },
+                placeholder = { Text("https://hermes-bridge.example") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
+                value = hermesBridgeToken,
+                onValueChange = { hermesBridgeToken = it },
+                label = { Text("Hermes Bridge Bearer Token (Optional)") },
+                singleLine = true,
+                visualTransformation = if (showHermesToken) VisualTransformation.None else PasswordVisualTransformation(),
+                trailingIcon = {
+                    IconButton(onClick = { showHermesToken = !showHermesToken }) {
+                        Icon(
+                            imageVector = if (showHermesToken) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                            contentDescription = "Toggle Hermes token visibility",
+                        )
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+            )
+
             OutlinedTextField(
                 value = systemInstruction,
                 onValueChange = { systemInstruction = it },
@@ -272,6 +312,8 @@ fun GeminiSettingsSheet(
                                 mediaResolution = mediaResolution,
                                 customWakePhrase = customWakePhrase.trim(),
                                 systemInstruction = systemInstruction.trim(),
+                                hermesBridgeUrl = hermesBridgeUrl.trim(),
+                                hermesBridgeToken = hermesBridgeToken.trim(),
                             ),
                             selectedQuality,
                             selectedGlassesFps,

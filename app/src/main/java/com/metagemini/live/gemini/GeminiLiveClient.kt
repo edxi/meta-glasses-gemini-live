@@ -14,6 +14,7 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
+import org.json.JSONObject
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
@@ -312,12 +313,27 @@ class GeminiLiveClient(
     ): Boolean {
         val ws = webSocket ?: return false
         if (!setupComplete.get()) return false
+        return sendToolResponse(
+            callId = callId,
+            toolName = toolName,
+            response = JSONObject()
+                .put("status", status)
+                .put("message", message),
+        )
+    }
+
+    fun sendToolResponse(
+        callId: String,
+        toolName: String,
+        response: JSONObject,
+    ): Boolean {
+        val ws = webSocket ?: return false
+        if (!setupComplete.get()) return false
         return ws.send(
             GeminiLiveProtocol.buildToolResponseMessage(
                 callId = callId,
                 toolName = toolName,
-                status = status,
-                message = message,
+                response = response,
             ),
         )
     }

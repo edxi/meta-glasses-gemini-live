@@ -19,6 +19,7 @@ import com.metagemini.live.gemini.GeminiLiveProtocol
 import com.metagemini.live.gemini.GeminiServerEvent
 import com.metagemini.live.gemini.GeminiStreamStats
 import com.metagemini.live.gemini.GeminiToolCall
+import com.metagemini.live.hermes.HermesBridgeClient
 import com.metagemini.live.glasses.CompressedHevcFrame
 import com.metagemini.live.glasses.GlassesSessionManager
 import com.metagemini.live.glasses.GlassesSessionMode
@@ -89,6 +90,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val settingsRepository = SettingsRepository(application)
     private val bluetoothAudioRouter = BluetoothAudioRouter(application)
     private val mockController = MockGlassesController(application)
+    private val hermesBridgeClient = HermesBridgeClient()
 
     private val nextEntryId = AtomicLong(1L)
 
@@ -241,6 +243,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (state == GeminiConnectionState.READY) {
                     appendSystemNote("Connected to Gemini Live (${_uiState.value.config.model}). Start speaking!")
                 }
+                if (state == GeminiConnectionState.DISCONNECTED || state == GeminiConnectionState.ERROR) {
+                    hermesBridgeClient.cancelInFlight()
+                }
             }
         }
         viewModelScope.launch {
@@ -390,6 +395,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
 
+            GeminiLiveProtocol.TOOL_ASK_HERMES,
+            GeminiLiveProtocol.TOOL_STEER_HERMES,
+            GeminiLiveProtocol.TOOL_CANCEL_HERMES,
+            -> executeHermesToolCall(call)
+
             else -> {
                 geminiClient.sendToolResponse(
                     callId = call.id,
@@ -398,6 +408,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     message = "Unsupported tool: ${call.name}",
                 )
             }
+        }
+    }
+
+    private fun executeHermesToolCall(call: GeminiToolCall) {
+        val config = _uiState.value.config
+        if (!config.isHermesBridgeEnabled) {
+            geminiClient.sendToolResponse(
+                callId = call.id,
+                toolName = call.name,
+                response = HermesBridgeClient.errorResponse("Hermes Bridge is not configured."),
+            )
+            return
+        }
+
+        appendSystemNote("Delegating to Hermes (${call.name})...")
+        viewModelScope.launch(Dispatchers.IO) {
+            val response = hermesBridgeClient.invoke(
+                baseUrl = config.hermesBridgeUrl,
+                bearerToken = config.hermesBridgeToken,
+                toolName = call.name,
+                argsJson = call.argsJson,
+            )
+            geminiClient.sendToolResponse(
+                callId = call.id,
+                toolName = call.name,
+                response = response,
+            )
         }
     }
 
@@ -766,6 +803,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         LiveSessionService.stop(getApplication())
+        hermesBridgeClient.cancelInFlight()
         voiceEngine.stop()
         geminiClient.disconnect()
         glassesManager.stopStreaming()
@@ -840,6 +878,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         LiveSessionService.stop(getApplication())
         VoiceInvocationCoordinator.onLaunchAppRequested = null
         handsFreeTrigger.release()
+        hermesBridgeClient.release()
         voiceEngine.release()
         geminiClient.release()
         glassesManager.release()
