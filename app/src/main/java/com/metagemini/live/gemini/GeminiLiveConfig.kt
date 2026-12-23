@@ -53,6 +53,8 @@ data class GeminiLiveConfig(
             "gemini-3.8-live",
         )
 
+        const val SYNC_TOOL_CALL_MODEL = "gemini-3.1-flash-live-preview"
+
         val VOICE_PRESETS = listOf(
             "Aoede",
             "Puck",

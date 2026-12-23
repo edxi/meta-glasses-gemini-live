@@ -158,4 +158,68 @@ class HermesBridgeClientTest {
         assertEquals("error", steer.getString("status"))
         client.release()
     }
+
+    @Test
+    fun `malformed tool args do not make an HTTP call`() {
+        val client = HermesBridgeClient()
+        val baseUrl = server.url("/").toString()
+        val malformed = client.invoke(baseUrl, null, "ask_hermes", "not-json")
+        val blank = client.invoke(baseUrl, null, "ask_hermes", """{"request":""}""")
+        assertEquals("error", malformed.getString("status"))
+        assertEquals("error", blank.getString("status"))
+        assertEquals(0, server.requestCount)
+        client.release()
+    }
+
+    @Test
+    fun `non-2xx JSON body is forced to status error`() {
+        val parsed = HermesBridgeClient.parseBridgeResponse(
+            rawBody = """{"status":"ok","error":"nope"}""",
+            httpCode = 503,
+            successful = false,
+        )
+        assertEquals("error", parsed.getString("status"))
+        assertEquals("nope", parsed.getString("error"))
+    }
+
+    @Test
+    fun `redirects are disabled so token bearing POSTs are not replayed`() {
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(302)
+                .addHeader("Location", server.url("/stolen").toString())
+                .setBody("""{"status":"ok"}"""),
+        )
+        server.enqueue(MockResponse().setBody("""{"status":"done"}"""))
+        val client = HermesBridgeClient()
+        assertFalse(client.redirectsEnabled())
+
+        val response = client.askHermes(server.url("/").toString(), "secret-token", "hello")
+        assertEquals("error", response.getString("status"))
+        assertEquals(1, server.requestCount)
+        client.release()
+    }
+
+    @Test
+    fun `cancelInFlight before call registration cancels immediately`() {
+        val client = HermesBridgeClient()
+        client.onBeforeCallRegistered = { client.cancelInFlight() }
+        val result = client.askHermes(server.url("/").toString(), "token", "long task")
+        assertEquals("error", result.getString("status"))
+        assertTrue(result.getString("error").contains("cancelled"))
+        assertEquals(0, server.requestCount)
+        client.release()
+    }
+
+    @Test
+    fun `oversized response bodies are rejected`() {
+        server.enqueue(
+            MockResponse().setBody("x".repeat(HermesBridgeClient.MAX_RESPONSE_BYTES + 8)),
+        )
+        val client = HermesBridgeClient()
+        val response = client.askHermes(server.url("/").toString(), null, "hello")
+        assertEquals("error", response.getString("status"))
+        assertTrue(response.getString("error").contains("too large"))
+        client.release()
+    }
 }

@@ -58,7 +58,7 @@ app/src/main/java/com/metagemini/live/
    The debug APK is written to `app/build/outputs/apk/debug/app-debug.apk`.
 2. *(Optional)* Pre-fill `gemini.api.key`, `mwdat.application.id`, and `mwdat.client.token` in `local.properties` (defaults to `0`/`0` for Meta Developer Mode). These IDs are written into string resources so Android does not coerce `"0"` to an Integer and `MetaWearablesConfig` can read them.
 3. Install on your Android phone (`./gradlew installDebug`), open the app:
-   - Tap the **Settings** icon (top-right) and paste your **Gemini API Key** (default model `gemini-live-1`; presets also include `gemini-4-live`, `gemini-2.5-flash-native-audio-preview-12-2025`, `gemini-3.1-flash-live-preview`, and `gemini-3.8-live`).
+   - Tap the **Settings** icon (top-right) and paste your **Gemini API Key** (default model `gemini-live-1`; presets also include `gemini-4-live`, `gemini-2.5-flash-native-audio-preview-12-2025`, `gemini-3.1-flash-live-preview`, and `gemini-3.8-live`). `gemini-3.1-flash-live-preview` is a legacy synchronous-only tool-call model, so long Hermes tasks can pause audio on that preset. Prefer `gemini-live-1`, `gemini-4-live`, or `gemini-3.8-live` for Hermes delegation.
    - Tap the **Glasses** icon (top-right) -> **Register with Meta AI** -> **Request Glasses Camera Permission** (or tap **Enable Mock Ray-Ban Meta (Phone Camera)** to test immediately without physical glasses).
    - Tap **Go Live** and start talking to Gemini about what you see, or tap **Meet** for camera-only Meeting Preview.
 
@@ -84,6 +84,8 @@ When a valid `http://` or `https://` URL is configured, the Live session also de
 - `cancel_hermes` — stop the current Hermes task
 
 The app POSTs to `<baseUrl>/tools/ask_hermes`, `/tools/steer_hermes`, and `/tools/cancel_hermes`. An optional Bearer token is stored locally and sent as `Authorization: Bearer <token>`. Direct conversational and visual questions stay on the live audio/video stream; computer, server, file, command, and complex agent work is delegated to Hermes.
+
+Use a valid `http://` or `https://` base URL with no query, fragment, or user info. `http://` is intended only for trusted LAN or USB-forwarded connections because traffic and any Bearer token are sent unencrypted. Stopping a Live session while Hermes is working sends a best-effort `cancel_hermes` so the host task does not keep running unattended.
 
 ## Meeting Preview on macOS (Mode A + Mode B)
 

@@ -289,6 +289,52 @@ class GeminiLiveProtocolTest {
     }
 
     @Test
+    fun `buildSetupMessage declares only Hermes tools when voice tools are disabled`() {
+        val setup = JSONObject(
+            GeminiLiveProtocol.buildSetupMessage(
+                GeminiLiveConfig(
+                    enableVoiceTools = false,
+                    hermesBridgeUrl = "https://bridge.example",
+                    systemInstruction = "Be concise.",
+                ),
+            ),
+        ).getJSONObject("setup")
+        assertEquals(
+            listOf(
+                GeminiLiveProtocol.TOOL_ASK_HERMES,
+                GeminiLiveProtocol.TOOL_STEER_HERMES,
+                GeminiLiveProtocol.TOOL_CANCEL_HERMES,
+            ),
+            toolNames(setup),
+        )
+        val sysText = setup.getJSONObject("systemInstruction").getJSONArray("parts").getJSONObject(0).getString("text")
+        assertTrue(sysText.contains("ask_hermes"))
+    }
+
+    @Test
+    fun `buildSetupMessage ignores Hermes URLs with query fragment or userinfo`() {
+        listOf(
+            "https://bridge.example/?token=1",
+            "https://bridge.example/#frag",
+            "https://user:pass@bridge.example",
+        ).forEach { url ->
+            val setup = JSONObject(
+                GeminiLiveProtocol.buildSetupMessage(
+                    GeminiLiveConfig(systemInstruction = "Be concise.", hermesBridgeUrl = url),
+                ),
+            ).getJSONObject("setup")
+            assertEquals(
+                listOf(
+                    GeminiLiveProtocol.TOOL_CAPTURE_HIGH_RES_PHOTO,
+                    GeminiLiveProtocol.TOOL_SET_VIDEO_STREAMING,
+                    GeminiLiveProtocol.TOOL_STOP_LIVE_SESSION,
+                ),
+                toolNames(setup),
+            )
+        }
+    }
+
+    @Test
     fun `buildToolResponseMessage passes structured Hermes results and errors`() {
         val glasses = JSONObject(
             GeminiLiveProtocol.buildToolResponseMessage(

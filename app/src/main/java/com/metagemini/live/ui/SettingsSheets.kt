@@ -44,6 +44,7 @@ import androidx.compose.ui.unit.sp
 import com.meta.wearable.dat.camera.types.VideoQuality
 import com.meta.wearable.dat.core.types.RegistrationState
 import com.metagemini.live.gemini.GeminiLiveConfig
+import com.metagemini.live.hermes.HermesBridgeUrls
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -65,6 +66,7 @@ fun GeminiSettingsSheet(
     var systemInstruction by remember(config) { mutableStateOf(config.systemInstruction) }
     var hermesBridgeUrl by remember(config) { mutableStateOf(config.hermesBridgeUrl) }
     var hermesBridgeToken by remember(config) { mutableStateOf(config.hermesBridgeToken) }
+    var hermesUrlError by remember { mutableStateOf<String?>(null) }
     var showHermesToken by remember { mutableStateOf(false) }
     var selectedQuality by remember(videoQuality) { mutableStateOf(videoQuality) }
     var selectedGlassesFps by remember(glassesStreamFps) { mutableStateOf(glassesStreamFps) }
@@ -125,6 +127,14 @@ fun GeminiSettingsSheet(
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
+            if (model.trim() == GeminiLiveConfig.SYNC_TOOL_CALL_MODEL) {
+                Text(
+                    "gemini-3.1-flash-live-preview handles tool calls synchronously, unlike gemini-live-1, gemini-4-live, and gemini-3.8-live. Long Hermes tasks can pause audio on this legacy preset.",
+                    color = Color(0xFFFBBF24),
+                    fontSize = 12.sp,
+                    lineHeight = 16.sp,
+                )
+            }
 
             Text("Gemini Voice", color = Color(0xFFD1D5DB), fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
             FlowRow(
@@ -258,12 +268,36 @@ fun GeminiSettingsSheet(
             )
             OutlinedTextField(
                 value = hermesBridgeUrl,
-                onValueChange = { hermesBridgeUrl = it },
+                onValueChange = {
+                    hermesBridgeUrl = it
+                    hermesUrlError = HermesBridgeUrls.validationError(it)
+                },
                 label = { Text("Hermes Bridge URL") },
                 placeholder = { Text("https://hermes-bridge.example") },
                 singleLine = true,
+                isError = hermesUrlError != null,
                 modifier = Modifier.fillMaxWidth(),
             )
+            if (hermesUrlError != null) {
+                Text(
+                    hermesUrlError ?: "",
+                    color = Color(0xFFF87171),
+                    fontSize = 12.sp,
+                    lineHeight = 16.sp,
+                )
+            }
+            if (hermesBridgeUrl.trim().startsWith("http://", ignoreCase = true)) {
+                Text(
+                    if (hermesBridgeToken.isNotBlank()) {
+                        "This HTTP URL sends bridge traffic and the Bearer token unencrypted. Use HTTP only on a trusted LAN or USB-forwarded connection."
+                    } else {
+                        "This HTTP URL sends bridge traffic unencrypted. Use HTTP only on a trusted LAN or USB-forwarded connection."
+                    },
+                    color = Color(0xFFFBBF24),
+                    fontSize = 12.sp,
+                    lineHeight = 16.sp,
+                )
+            }
             OutlinedTextField(
                 value = hermesBridgeToken,
                 onValueChange = { hermesBridgeToken = it },
@@ -302,23 +336,28 @@ fun GeminiSettingsSheet(
                 }
                 Button(
                     onClick = {
-                        onSave(
-                            config.copy(
-                                apiKey = apiKey.trim(),
-                                model = model.trim().ifBlank { GeminiLiveConfig.DEFAULT_MODEL },
-                                voiceName = voice,
-                                videoFps = videoFps,
-                                jpegQuality = jpegQuality,
-                                mediaResolution = mediaResolution,
-                                customWakePhrase = customWakePhrase.trim(),
-                                systemInstruction = systemInstruction.trim(),
-                                hermesBridgeUrl = hermesBridgeUrl.trim(),
-                                hermesBridgeToken = hermesBridgeToken.trim(),
-                            ),
-                            selectedQuality,
-                            selectedGlassesFps,
-                        )
-                        onDismiss()
+                        val urlError = HermesBridgeUrls.validationError(hermesBridgeUrl)
+                        if (urlError != null) {
+                            hermesUrlError = urlError
+                        } else {
+                            onSave(
+                                config.copy(
+                                    apiKey = apiKey.trim(),
+                                    model = model.trim().ifBlank { GeminiLiveConfig.DEFAULT_MODEL },
+                                    voiceName = voice,
+                                    videoFps = videoFps,
+                                    jpegQuality = jpegQuality,
+                                    mediaResolution = mediaResolution,
+                                    customWakePhrase = customWakePhrase.trim(),
+                                    systemInstruction = systemInstruction.trim(),
+                                    hermesBridgeUrl = HermesBridgeUrls.normalize(hermesBridgeUrl),
+                                    hermesBridgeToken = hermesBridgeToken.trim(),
+                                ),
+                                selectedQuality,
+                                selectedGlassesFps,
+                            )
+                            onDismiss()
+                        }
                     },
                     modifier = Modifier.weight(1f),
                 ) {
