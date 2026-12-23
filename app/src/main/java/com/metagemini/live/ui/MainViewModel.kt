@@ -3,6 +3,7 @@ package com.metagemini.live.ui
 import android.app.Activity
 import android.app.Application
 import android.graphics.Bitmap
+import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.meta.wearable.dat.camera.types.VideoQuality
@@ -19,6 +20,9 @@ import com.metagemini.live.gemini.GeminiLiveProtocol
 import com.metagemini.live.gemini.GeminiServerEvent
 import com.metagemini.live.gemini.GeminiStreamStats
 import com.metagemini.live.gemini.GeminiToolCall
+import com.metagemini.live.hermes.HermesBridgeClient
+import com.metagemini.live.hermes.HermesBridgeUrls
+import com.metagemini.live.hermes.HermesSessionGate
 import com.metagemini.live.glasses.CompressedHevcFrame
 import com.metagemini.live.glasses.GlassesSessionManager
 import com.metagemini.live.glasses.GlassesSessionMode
@@ -47,6 +51,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
 data class LiveUiState(
@@ -89,6 +94,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val settingsRepository = SettingsRepository(application)
     private val bluetoothAudioRouter = BluetoothAudioRouter(application)
     private val mockController = MockGlassesController(application)
+    private val hermesBridgeClient = HermesBridgeClient()
+    private val hermesSessionGate = HermesSessionGate()
+    private val hermesJobs = ConcurrentHashMap.newKeySet<Job>()
 
     private val nextEntryId = AtomicLong(1L)
 
@@ -241,6 +249,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (state == GeminiConnectionState.READY) {
                     appendSystemNote("Connected to Gemini Live (${_uiState.value.config.model}). Start speaking!")
                 }
+                if (state == GeminiConnectionState.RECONNECTING ||
+                    state == GeminiConnectionState.DISCONNECTED ||
+                    state == GeminiConnectionState.ERROR
+                ) {
+                    invalidateHermesSession(cancelRemoteTask = false)
+                }
             }
         }
         viewModelScope.launch {
@@ -390,6 +404,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
 
+            GeminiLiveProtocol.TOOL_ASK_HERMES,
+            GeminiLiveProtocol.TOOL_STEER_HERMES,
+            GeminiLiveProtocol.TOOL_CANCEL_HERMES,
+            -> executeHermesToolCall(call)
+
             else -> {
                 geminiClient.sendToolResponse(
                     callId = call.id,
@@ -399,6 +418,72 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
         }
+    }
+
+    private fun executeHermesToolCall(call: GeminiToolCall) {
+        val config = _uiState.value.config
+        if (!config.isHermesBridgeEnabled) {
+            geminiClient.sendToolResponse(
+                callId = call.id,
+                toolName = call.name,
+                response = HermesBridgeClient.errorResponse("Hermes Bridge is not configured."),
+            )
+            return
+        }
+
+        appendSystemNote("Delegating to Hermes (${call.name})...")
+        val generation = hermesSessionGate.snapshot()
+        val job = viewModelScope.launch(Dispatchers.IO) {
+            val response = hermesBridgeClient.invoke(
+                baseUrl = config.hermesBridgeUrl,
+                bearerToken = config.hermesBridgeToken,
+                toolName = call.name,
+                argsJson = call.argsJson,
+            )
+            if (!hermesSessionGate.isCurrent(generation)) {
+                Log.i(TAG, "Dropping stale Hermes toolResponse for ${call.name} after session change")
+                return@launch
+            }
+            val sent = geminiClient.sendToolResponse(
+                callId = call.id,
+                toolName = call.name,
+                response = response,
+            )
+            if (!sent) {
+                Log.w(TAG, "Failed to send Hermes toolResponse for ${call.name}")
+            }
+            appendSystemNote(hermesCompletionNote(call.name, response))
+        }
+        hermesJobs += job
+        job.invokeOnCompletion { hermesJobs -= job }
+    }
+
+    private fun hermesCompletionNote(toolName: String, response: JSONObject): String {
+        val status = response.optString("status")
+        val error = response.optString("error")
+        return when {
+            status.equals("error", ignoreCase = true) || error.isNotBlank() ->
+                "Hermes $toolName failed: ${error.ifBlank { status.ifBlank { "error" } }}"
+            status.isNotBlank() -> "Hermes $toolName: $status"
+            else -> "Hermes $toolName finished."
+        }
+    }
+
+    private fun invalidateHermesSession(cancelRemoteTask: Boolean) {
+        val hadHermesWork = hermesBridgeClient.hasInFlight() || hermesJobs.isNotEmpty()
+        hermesSessionGate.bump()
+        hermesJobs.forEach { job -> job.cancel() }
+        hermesJobs.clear()
+        val config = _uiState.value.config
+        if (cancelRemoteTask && config.isHermesBridgeEnabled && hadHermesWork) {
+            viewModelScope.launch(Dispatchers.IO) {
+                hermesBridgeClient.cancelHermesBestEffort(
+                    baseUrl = config.hermesBridgeUrl,
+                    bearerToken = config.hermesBridgeToken,
+                )
+            }
+        }
+        hermesBridgeClient.cancelInFlight()
     }
 
     private fun upsertTranscript(role: SpeakerRole, chunk: String, finished: Boolean) {
@@ -446,10 +531,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun updateConfig(newConfig: GeminiLiveConfig) {
-        settingsRepository.saveConfig(newConfig)
-        applyConfigToManagers(newConfig)
-        _uiState.update { it.copy(config = newConfig, bannerMessage = "Settings saved") }
+    fun updateConfig(newConfig: GeminiLiveConfig): Boolean {
+        val urlError = HermesBridgeUrls.validationError(newConfig.hermesBridgeUrl)
+        if (urlError != null) {
+            _uiState.update { it.copy(bannerMessage = urlError) }
+            return false
+        }
+        val normalized = newConfig.copy(
+            hermesBridgeUrl = HermesBridgeUrls.normalize(newConfig.hermesBridgeUrl),
+            hermesBridgeToken = newConfig.hermesBridgeToken.trim(),
+        )
+        settingsRepository.saveConfig(normalized)
+        applyConfigToManagers(normalized)
+        _uiState.update {
+            it.copy(config = settingsRepository.loadConfig(), bannerMessage = "Settings saved")
+        }
+        return true
     }
 
     fun setGlassesStreamSettings(quality: VideoQuality, streamFps: Int) {
@@ -750,6 +847,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         // 3. Connect Gemini Live WebSocket
+        hermesSessionGate.bump()
         geminiClient.connect(state.config)
 
         // 4. Start full-duplex 16kHz mic capture & 24kHz speaker playback
@@ -766,6 +864,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         LiveSessionService.stop(getApplication())
+        invalidateHermesSession(cancelRemoteTask = true)
         voiceEngine.stop()
         geminiClient.disconnect()
         glassesManager.stopStreaming()
@@ -840,10 +939,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         LiveSessionService.stop(getApplication())
         VoiceInvocationCoordinator.onLaunchAppRequested = null
         handsFreeTrigger.release()
+        invalidateHermesSession(cancelRemoteTask = false)
+        hermesBridgeClient.release()
         voiceEngine.release()
         geminiClient.release()
         glassesManager.release()
         bluetoothAudioRouter.stopVoiceRouting()
         mockController.disableMockMode()
+    }
+
+    companion object {
+        private const val TAG = "MainViewModel"
     }
 }
