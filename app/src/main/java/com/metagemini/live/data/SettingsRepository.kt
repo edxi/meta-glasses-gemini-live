@@ -3,17 +3,26 @@ package com.metagemini.live.data
 import android.content.Context
 import com.meta.wearable.dat.camera.types.VideoQuality
 import com.metagemini.live.BuildConfig
+import com.metagemini.live.adapter.BackendCredentialStore
+import com.metagemini.live.adapter.BackendId
 import com.metagemini.live.gemini.GeminiLiveConfig
 import com.metagemini.live.gemini.GeminiMediaResolution
 
-class SettingsRepository(context: Context) {
+class SettingsRepository(
+    context: Context,
+    private val credentialStore: BackendCredentialStore = BackendCredentialStore(context),
+) {
 
     private val prefs = context.getSharedPreferences("meta_gemini_settings", Context.MODE_PRIVATE)
 
+    init {
+        migrateLegacyGeminiApiKey()
+    }
+
     fun loadConfig(): GeminiLiveConfig {
-        val savedKey = prefs.getString(KEY_API_KEY, null)
+        val savedKey = credentialStore.getSecret(BackendId.GEMINI_LIVE)
         return GeminiLiveConfig(
-            apiKey = if (!savedKey.isNullOrBlank()) savedKey else BuildConfig.DEFAULT_GEMINI_API_KEY,
+            apiKey = if (savedKey.isNotBlank()) savedKey else BuildConfig.DEFAULT_GEMINI_API_KEY,
             model = prefs.getString(KEY_MODEL, GeminiLiveConfig.DEFAULT_MODEL)
                 ?: GeminiLiveConfig.DEFAULT_MODEL,
             voiceName = prefs.getString(KEY_VOICE, GeminiLiveConfig.DEFAULT_VOICE)
@@ -36,8 +45,9 @@ class SettingsRepository(context: Context) {
     }
 
     fun saveConfig(config: GeminiLiveConfig) {
+        credentialStore.putSecret(BackendId.GEMINI_LIVE, config.apiKey)
         prefs.edit()
-            .putString(KEY_API_KEY, config.apiKey.trim())
+            .remove(KEY_API_KEY)
             .putString(KEY_MODEL, config.model.trim().ifBlank { GeminiLiveConfig.DEFAULT_MODEL })
             .putString(KEY_VOICE, config.voiceName)
             .putFloat(KEY_VIDEO_FPS, config.videoFps)
@@ -87,6 +97,25 @@ class SettingsRepository(context: Context) {
         return prefs.getInt(KEY_USB_STREAM_PORT, DEFAULT_USB_STREAM_PORT)
     }
 
+    fun loadActiveBackendId(): BackendId {
+        return BackendId.fromWireValue(prefs.getString(KEY_ACTIVE_BACKEND, BackendId.GEMINI_LIVE.wireValue))
+    }
+
+    fun saveActiveBackendId(backendId: BackendId) {
+        prefs.edit().putString(KEY_ACTIVE_BACKEND, backendId.wireValue).apply()
+    }
+
+    fun credentialStore(): BackendCredentialStore = credentialStore
+
+    private fun migrateLegacyGeminiApiKey() {
+        val legacy = prefs.getString(KEY_API_KEY, null)?.trim().orEmpty()
+        if (legacy.isEmpty()) return
+        if (credentialStore.getSecret(BackendId.GEMINI_LIVE).isBlank()) {
+            credentialStore.putSecret(BackendId.GEMINI_LIVE, legacy)
+        }
+        prefs.edit().remove(KEY_API_KEY).apply()
+    }
+
     companion object {
         const val DEFAULT_GLASSES_STREAM_FPS = 15
         const val DEFAULT_MEETING_STREAM_FPS = 24
@@ -106,5 +135,6 @@ class SettingsRepository(context: Context) {
         private const val KEY_MEETING_QUALITY = "meeting_video_quality"
         private const val KEY_MEETING_FPS = "meeting_stream_fps"
         private const val KEY_USB_STREAM_PORT = "usb_stream_port"
+        private const val KEY_ACTIVE_BACKEND = "active_ai_backend"
     }
 }

@@ -79,7 +79,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.meta.wearable.dat.core.types.RegistrationState
-import com.metagemini.live.gemini.GeminiConnectionState
+import com.metagemini.live.adapter.AdapterConnectionState
 
 @Composable
 fun LiveHudScreen(
@@ -163,9 +163,11 @@ fun LiveHudScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     LiveStreamBadge(uiState = uiState)
-                    GeminiStatusPill(
-                        geminiState = uiState.geminiState,
+                    BackendStatusPill(
+                        backendName = uiState.activeBackendName,
+                        adapterState = uiState.adapterState,
                         isModelSpeaking = uiState.isModelSpeaking,
+                        onClick = onOpenSettingsSheet,
                     )
                 }
 
@@ -245,9 +247,9 @@ fun LiveHudScreen(
             )
 
             // Error / Info Banner
-            val bannerText = uiState.bannerMessage ?: uiState.geminiError ?: uiState.glasses.lastError
+            val bannerText = uiState.bannerMessage ?: uiState.adapterError ?: uiState.glasses.lastError
             if (!bannerText.isNullOrBlank()) {
-                val isError = uiState.geminiError != null || uiState.glasses.lastError != null
+                val isError = uiState.adapterError != null || uiState.glasses.lastError != null
                 Surface(
                     shape = RoundedCornerShape(14.dp),
                     color = if (isError) Color(0xDD451219) else Color(0xDD172236),
@@ -319,7 +321,11 @@ fun LiveHudScreen(
                                     modifier = Modifier.size(16.dp),
                                 )
                                 Text(
-                                    text = if (uiState.isModelSpeaking) "Gemini speaking..." else "Live Conversation",
+                                    text = if (uiState.isModelSpeaking) {
+                                        "${uiState.activeBackendName} speaking..."
+                                    } else {
+                                        "Live Conversation"
+                                    },
                                     color = Color(0xFFD1D5DB),
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.SemiBold,
@@ -354,7 +360,7 @@ fun LiveHudScreen(
             }
 
             // Optional quick text prompt input when Gemini Live is ready
-            if (uiState.geminiState == GeminiConnectionState.READY) {
+            if (uiState.adapterState == AdapterConnectionState.READY) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -365,7 +371,7 @@ fun LiveHudScreen(
                         onValueChange = { textDraft = it },
                         placeholder = {
                             Text(
-                                "Ask Gemini about what you see...",
+                                "Ask ${uiState.activeBackendName} about what you see...",
                                 fontSize = 13.sp,
                                 color = Color(0xFF9CA3AF),
                             )
@@ -574,7 +580,7 @@ private fun LiveCameraBackdrop(
                 }
 
                 Text(
-                    text = "Meta Glasses → Gemini Live",
+                    text = "Meta Glasses → ${uiState.activeBackendName}",
                     color = Color.White,
                     fontSize = 20.sp,
                     fontWeight = FontWeight.Bold,
@@ -588,7 +594,7 @@ private fun LiveCameraBackdrop(
                     !isRegistered ->
                         "Pair & register your Ray-Ban Meta glasses via Meta AI — or tap the Glasses icon to test with MockDeviceKit."
                     else ->
-                        "Glasses ready. Tap Go Live below to stream first-person video & voice to Gemini."
+                        "Glasses ready. Tap Go Live below to stream first-person video & voice to ${uiState.activeBackendName}."
                 }
                 Text(
                     text = statusHint,
@@ -667,24 +673,29 @@ private fun LiveStreamBadge(uiState: LiveUiState) {
 }
 
 @Composable
-private fun GeminiStatusPill(
-    geminiState: GeminiConnectionState,
+private fun BackendStatusPill(
+    backendName: String,
+    adapterState: AdapterConnectionState,
     isModelSpeaking: Boolean,
+    onClick: () -> Unit,
 ) {
     val (label, color) = when {
-        isModelSpeaking -> "Gemini Speaking" to Color(0xFFA78BFA)
-        geminiState == GeminiConnectionState.READY -> "Gemini Live" to Color(0xFF60A5FA)
-        geminiState == GeminiConnectionState.RECONNECTING -> "Reconnecting..." to Color(0xFFFBBF24)
-        geminiState == GeminiConnectionState.CONNECTING ||
-            geminiState == GeminiConnectionState.CONFIGURING -> "Connecting..." to Color(0xFFFBBF24)
-        geminiState == GeminiConnectionState.ERROR -> "Gemini Error" to Color(0xFFF87171)
-        else -> "Gemini Idle" to Color(0xFF9CA3AF)
+        isModelSpeaking -> "$backendName Speaking" to Color(0xFFA78BFA)
+        adapterState == AdapterConnectionState.READY -> backendName to Color(0xFF60A5FA)
+        adapterState == AdapterConnectionState.RECONNECTING -> "Reconnecting..." to Color(0xFFFBBF24)
+        adapterState == AdapterConnectionState.CONNECTING ||
+            adapterState == AdapterConnectionState.CONFIGURING -> "Connecting..." to Color(0xFFFBBF24)
+        adapterState == AdapterConnectionState.ERROR -> "$backendName Error" to Color(0xFFF87171)
+        else -> "$backendName Idle" to Color(0xFF9CA3AF)
     }
 
     Surface(
         shape = RoundedCornerShape(50),
         color = Color(0xBB111827),
         border = BorderStroke(1.dp, color.copy(alpha = 0.45f)),
+        modifier = Modifier
+            .clip(RoundedCornerShape(50))
+            .clickable(onClick = onClick),
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
@@ -745,7 +756,7 @@ private fun TelemetryChip(
 private fun TranscriptBubble(entry: TranscriptEntry) {
     val (prefix, textColor) = when (entry.role) {
         SpeakerRole.USER -> "You" to Color(0xFF93C5FD)
-        SpeakerRole.GEMINI -> "Gemini" to Color(0xFFE9D5FF)
+        SpeakerRole.GEMINI -> "AI" to Color(0xFFE9D5FF)
         SpeakerRole.SYSTEM -> "Status" to Color(0xFF9CA3AF)
     }
     Row(

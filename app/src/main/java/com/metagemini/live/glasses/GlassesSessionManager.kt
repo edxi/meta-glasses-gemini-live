@@ -29,7 +29,6 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
 
 enum class GlassesSessionMode {
     GEMINI_LIVE,
@@ -70,7 +69,8 @@ data class GlassesStreamSnapshot(
  * - Single-pass YUV -> high-quality JPEG encoding (zero double-JPEG loss) for Gemini Live
  */
 class GlassesSessionManager(
-    private val onGeminiFrameJpeg: (ByteArray) -> Unit,
+    private val onLiveRawFrame: (ByteArray, Int, Int) -> Unit = { _, _, _ -> },
+    private val onHdSnapshotJpeg: (ByteArray) -> Unit = {},
     private val onCompressedHevcFrame: (CompressedHevcFrame) -> Unit = {},
     private val onMeetingYuvFrame: (ByteArray, Int, Int, Long) -> Unit = { _, _, _, _ -> },
 ) {
@@ -95,7 +95,6 @@ class GlassesSessionManager(
     private var streamJobs: MutableList<Job> = mutableListOf()
 
     private val isDecodingFrame = AtomicBoolean(false)
-    private val lastGeminiSendMs = AtomicLong(0L)
     private var fpsWindowStartMs = 0L
     private var fpsFrameCount = 0
 
@@ -107,16 +106,10 @@ class GlassesSessionManager(
     var streamFrameRate: Int = 15
 
     @Volatile
-    var geminiFrameIntervalMs: Long = 1000L
+    var previewJpegQuality: Int = 92
 
     @Volatile
-    var geminiMaxDimension: Int = 1280
-
-    @Volatile
-    var geminiJpegQuality: Int = 92
-
-    @Volatile
-    var sendVideoToGeminiEnabled: Boolean = true
+    var sendVideoToBackendEnabled: Boolean = true
 
     @Volatile
     var sessionMode: GlassesSessionMode = GlassesSessionMode.GEMINI_LIVE
@@ -314,32 +307,21 @@ class GlassesSessionManager(
         if (!isDecodingFrame.compareAndSet(false, true)) return
         try {
             val now = System.currentTimeMillis()
-            val shouldSendToGemini = if (sendVideoToGeminiEnabled) {
-                val lastSent = lastGeminiSendMs.get()
-                now - lastSent >= geminiFrameIntervalMs && lastGeminiSendMs.compareAndSet(lastSent, now)
-            } else {
-                false
-            }
+            val i420 = VideoFrameConverter.copyBufferBytes(frame.buffer)
 
-            // Single-pass direct YUV -> JPEG encoding (no double-JPEG compression!)
+            // HUD preview stays in the glasses pipeline; AI JPEG sampling is owned by MediaFrameSampler.
             val processed = VideoFrameConverter.processI420Frame(
                 buffer = frame.buffer,
                 width = frame.width,
                 height = frame.height,
-                encodeForGemini = shouldSendToGemini,
-                maxDimension = geminiMaxDimension,
-                geminiJpegQuality = geminiJpegQuality,
+                encodeForGemini = false,
+                previewJpegQuality = previewJpegQuality,
             ) ?: return
 
             _previewBitmap.value = processed.previewBitmap
 
-            val jpegForGemini = processed.geminiJpeg
-            if (jpegForGemini != null && jpegForGemini.isNotEmpty()) {
-                onGeminiFrameJpeg(jpegForGemini)
-                val sizeKb = ((jpegForGemini.size + 512) / 1024).coerceAtLeast(1)
-                if (_snapshot.value.lastSentFrameKb != sizeKb) {
-                    _snapshot.value = _snapshot.value.copy(lastSentFrameKb = sizeKb)
-                }
+            if (sendVideoToBackendEnabled && i420.isNotEmpty()) {
+                onLiveRawFrame(i420, frame.width, frame.height)
             }
 
             updateFps(now, frame.width, frame.height)
@@ -440,7 +422,7 @@ class GlassesSessionManager(
                     }
 
                     if (jpeg != null && jpeg.isNotEmpty()) {
-                        onGeminiFrameJpeg(jpeg)
+                        onHdSnapshotJpeg(jpeg)
                         val sizeKb = ((jpeg.size + 512) / 1024).coerceAtLeast(1)
                         _snapshot.value = _snapshot.value.copy(lastSentFrameKb = sizeKb)
                         onResult(Result.success(jpeg))
@@ -495,6 +477,12 @@ class GlassesSessionManager(
             measuredFps = 0f,
             lastSentFrameKb = 0,
         )
+    }
+
+    fun noteBackendFrameSent(sizeKb: Int) {
+        if (sizeKb > 0 && _snapshot.value.lastSentFrameKb != sizeKb) {
+            _snapshot.value = _snapshot.value.copy(lastSentFrameKb = sizeKb)
+        }
     }
 
     fun clearError() {

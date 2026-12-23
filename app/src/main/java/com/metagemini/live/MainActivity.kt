@@ -199,6 +199,9 @@ class MainActivity : ComponentActivity() {
                         config = uiState.config,
                         videoQuality = uiState.videoQuality,
                         glassesStreamFps = uiState.glassesStreamFps,
+                        activeBackendId = uiState.activeBackendId,
+                        availableBackends = uiState.availableBackends,
+                        onSelectBackend = { viewModel.selectBackend(it) },
                         onSave = { newConfig, quality, streamFps ->
                             viewModel.setGlassesStreamSettings(quality, streamFps)
                             viewModel.updateConfig(newConfig)

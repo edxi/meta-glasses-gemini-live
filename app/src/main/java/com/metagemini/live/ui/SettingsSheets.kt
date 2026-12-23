@@ -43,6 +43,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.meta.wearable.dat.camera.types.VideoQuality
 import com.meta.wearable.dat.core.types.RegistrationState
+import com.metagemini.live.adapter.BackendDescriptor
+import com.metagemini.live.adapter.BackendId
 import com.metagemini.live.gemini.GeminiLiveConfig
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -51,6 +53,9 @@ fun GeminiSettingsSheet(
     config: GeminiLiveConfig,
     videoQuality: VideoQuality,
     glassesStreamFps: Int,
+    activeBackendId: BackendId,
+    availableBackends: List<BackendDescriptor>,
+    onSelectBackend: (BackendId) -> Unit,
     onSave: (GeminiLiveConfig, VideoQuality, Int) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -78,10 +83,36 @@ fun GeminiSettingsSheet(
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Text(
-                text = "Gemini Live Settings",
+                text = "AI Backend Settings",
                 style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.Bold,
                 color = Color.White,
+            )
+
+            Text("Active AI Backend", color = Color(0xFFD1D5DB), fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                availableBackends.forEach { backend ->
+                    FilterChip(
+                        selected = activeBackendId == backend.id,
+                        onClick = { onSelectBackend(backend.id) },
+                        enabled = true,
+                        label = {
+                            Text(
+                                if (backend.implemented) backend.displayName else "${backend.displayName} · soon",
+                                fontSize = 12.sp,
+                            )
+                        },
+                    )
+                }
+            }
+            Text(
+                text = "Gemini Live is the active implemented backend. GrokBot, OpenAI Realtime, and Qwen/Doubao are registered stubs for upcoming adapters. Switching backends keeps the glasses DAT session and USB stream alive.",
+                color = Color(0xFF9CA3AF),
+                fontSize = 12.sp,
+                lineHeight = 16.sp,
             )
 
             OutlinedTextField(

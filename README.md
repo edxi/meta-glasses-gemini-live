@@ -14,14 +14,17 @@ An Android companion app (Kotlin + Jetpack Compose) for **Meta non-display AI gl
 
 ## Architecture
 
+Realtime AI traffic goes through the universal adapter layer (`com.metagemini.live.adapter.*`). Gemini Live is the first concrete backend. See [`docs/ai-adapter-architecture.md`](docs/ai-adapter-architecture.md) for the pipeline, hot-switch flow, and how to add a backend.
+
 ```text
 app/src/main/java/com/metagemini/live/
 ├── MetaGeminiApplication.kt        # Initializes Meta Wearables DAT SDK on startup
 ├── MainActivity.kt                 # Edge-to-edge Compose host, runtime + DAT permission launchers
+├── adapter/                        # AiBackendAdapter, registry, router, JPEG sampler, GeminiLiveAdapter
 ├── glasses/
 │   ├── GlassesSessionManager.kt    # DAT DeviceSession, Camera attach, Stream lifecycle & capturePhoto
 │   ├── MockGlassesController.kt    # MockDeviceKit helper (simulates Ray-Ban Meta with phone camera)
-│   └── VideoFrameConverter.kt      # I420 -> NV21 -> Bitmap & downscaled JPEG for Gemini Live
+│   └── VideoFrameConverter.kt      # I420 -> NV21 -> Bitmap & downscaled JPEG for AI backends
 ├── audio/
 │   ├── BluetoothAudioRouter.kt     # Routes communication audio to Meta glasses over Bluetooth SCO/BLE
 │   └── VoiceAudioEngine.kt         # 16kHz PCM capture + 24kHz PCM playback + AEC/NS + barge-in flush
@@ -30,11 +33,11 @@ app/src/main/java/com/metagemini/live/
 │   ├── GeminiLiveProtocol.kt       # Pure BidiGenerateContent v1beta WebSocket JSON encoder/parser
 │   └── GeminiLiveClient.kt         # OkHttp WebSocket client with setup-before-media ordering
 ├── data/
-│   └── SettingsRepository.kt       # Persists API key, model, voice, FPS, and prompt locally
+│   └── SettingsRepository.kt       # Persists model, voice, FPS, prompt; API keys via Keystore
 └── ui/
-    ├── MainViewModel.kt            # Orchestrates glasses stream, audio engine, and Gemini Live session
+    ├── MainViewModel.kt            # Orchestrates glasses stream, audio engine, and SessionRouter
     ├── LiveHudScreen.kt            # Full-screen camera HUD, telemetry pills, transcript & control dock
-    ├── SettingsSheets.kt           # Gemini Live settings sheet & Meta Glasses / MockDeviceKit sheet
+    ├── SettingsSheets.kt           # Backend selector, Gemini Live settings & MockDeviceKit sheet
     ├── TranscriptEntry.kt          # Conversation transcript models
     └── theme/Theme.kt              # Dark HUD Material 3 color palette
 ```
