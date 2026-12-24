@@ -1,5 +1,7 @@
 package com.metagemini.live.gallery
 
+import android.util.Log
+
 /**
  * Saves a captured glasses still into the phone Gallery. Failures never throw to callers:
  * Gemini Live photo forwarding must continue even if MediaStore is unavailable.
@@ -15,8 +17,10 @@ class GalleryPhotoSaver(
         preferredMimeType: String? = null,
     ): GallerySaveResult {
         if (originalBytes.isEmpty() && (fallbackJpegBytes == null || fallbackJpegBytes.isEmpty())) {
+            Log.w(TAG, "Gallery photo save skipped: captured photo bytes were empty")
             return GallerySaveResult(saved = false, error = "Captured photo bytes were empty")
         }
+        Log.i(TAG, "Gallery photo save start bytes=${originalBytes.size} mimeHint=$preferredMimeType")
 
         val primaryBytes = if (originalBytes.isNotEmpty()) originalBytes else fallbackJpegBytes!!
         val detected = GalleryMediaNames.detectImageFormat(primaryBytes)
@@ -29,7 +33,11 @@ class GalleryPhotoSaver(
             ?: GalleryMediaNames.mimeTypeForPhoto(primaryBytes, preferredMimeType)
 
         val primary = writePhoto(primaryBytes, format, mimeType)
-        if (primary.saved) return primary
+        if (primary.saved) {
+            Log.i(TAG, "Gallery photo saved ${primary.relativePath}/${primary.displayName} mime=${primary.mimeType}")
+            return primary
+        }
+        Log.w(TAG, "Gallery photo primary save failed: ${primary.error}")
 
         val fallback = fallbackJpegBytes
         if (fallback != null &&
@@ -41,12 +49,18 @@ class GalleryPhotoSaver(
                 format = DetectedImageFormat.JPEG,
                 mimeType = DetectedImageFormat.JPEG.mimeType,
             )
-            if (fallbackResult.saved) return fallbackResult
+            if (fallbackResult.saved) {
+                Log.i(TAG, "Gallery photo saved via JPEG fallback ${fallbackResult.relativePath}/${fallbackResult.displayName}")
+                return fallbackResult
+            }
+            val error = listOfNotNull(primary.error, fallbackResult.error).joinToString("; ")
+            Log.e(TAG, "Gallery photo save failed: $error")
             return GallerySaveResult(
                 saved = false,
-                error = listOfNotNull(primary.error, fallbackResult.error).joinToString("; "),
+                error = error,
             )
         }
+        Log.e(TAG, "Gallery photo save failed: ${primary.error}")
         return primary
     }
 
@@ -71,6 +85,7 @@ class GalleryPhotoSaver(
                 )
             } catch (t: Throwable) {
                 lastError = t.message ?: t.javaClass.simpleName
+                Log.w(TAG, "Gallery photo MediaStore insert failed for $displayName: $lastError")
                 return@repeat
             }
             try {
@@ -84,6 +99,7 @@ class GalleryPhotoSaver(
                 )
             } catch (t: Throwable) {
                 lastError = t.message ?: t.javaClass.simpleName
+                Log.e(TAG, "Gallery photo write/publish failed for $displayName: $lastError", t)
                 runCatching { pending.abort() }
             }
         }
@@ -96,6 +112,7 @@ class GalleryPhotoSaver(
     }
 
     companion object {
+        private const val TAG = "GalleryPhotoSaver"
         private const val MAX_NAME_ATTEMPTS = 5
     }
 }

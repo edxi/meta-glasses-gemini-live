@@ -411,35 +411,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun executeVoiceToolCall(call: GeminiToolCall) {
+        Log.i(TAG, "Voice tool call ${call.name}")
         when (call.name) {
             GeminiLiveProtocol.TOOL_CAPTURE_HIGH_RES_PHOTO -> {
                 val blocked = cameraController.captureBlockedReason()
                 if (blocked != null) {
                     appendSystemNote(blocked)
-                    geminiClient.sendToolResponse(
-                        callId = call.id,
-                        toolName = call.name,
-                        status = "error",
-                        message = blocked,
-                    )
+                    sendLoggedToolResponse(call, "error", blocked)
                     return
                 }
                 appendSystemNote("Voice command -> capturing full-resolution glasses photo...")
                 capturePhotoAndSaveToGallery { result ->
                     result.onSuccess { saved ->
-                        geminiClient.sendToolResponse(
-                            callId = call.id,
-                            toolName = call.name,
-                            status = "ok",
-                            message = saved.toolMessage,
-                        )
+                        sendLoggedToolResponse(call, "ok", saved.toolMessage)
                     }.onFailure { err ->
-                        geminiClient.sendToolResponse(
-                            callId = call.id,
-                            toolName = call.name,
-                            status = "error",
-                            message = err.message ?: "Camera stream is not active.",
-                        )
+                        sendLoggedToolResponse(call, "error", err.message ?: "Camera stream is not active.")
                     }
                 }
             }
@@ -450,11 +436,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }.getOrDefault(true)
                 viewModelScope.launch {
                     val outcome = applyVideoStreaming(enabled, source = "Voice command")
-                    geminiClient.sendToolResponse(
-                        callId = call.id,
-                        toolName = call.name,
-                        status = if (outcome.ok) "ok" else "error",
-                        message = outcome.message,
+                    sendLoggedToolResponse(
+                        call,
+                        if (outcome.ok) "ok" else "error",
+                        outcome.message,
                     )
                 }
             }
@@ -463,12 +448,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 viewModelScope.launch {
                     val result = startVideoRecordingInternal()
                     appendSystemNote(result.message)
-                    geminiClient.sendToolResponse(
-                        callId = call.id,
-                        toolName = call.name,
-                        status = if (result.ok) "ok" else "error",
-                        message = result.message,
-                    )
+                    sendLoggedToolResponse(call, if (result.ok) "ok" else "error", result.message)
                 }
             }
 
@@ -476,23 +456,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 viewModelScope.launch {
                     val result = stopVideoRecordingInternal(RecordingFinalizeReason.USER_STOP)
                     appendSystemNote(result.message)
-                    geminiClient.sendToolResponse(
-                        callId = call.id,
-                        toolName = call.name,
-                        status = if (result.ok) "ok" else "error",
-                        message = result.message,
-                    )
+                    sendLoggedToolResponse(call, if (result.ok) "ok" else "error", result.message)
                 }
             }
 
             GeminiLiveProtocol.TOOL_STOP_LIVE_SESSION -> {
                 appendSystemNote("Voice command -> ending live capture session.")
-                geminiClient.sendToolResponse(
-                    callId = call.id,
-                    toolName = call.name,
-                    status = "ok",
-                    message = "Stopping live capture session now.",
-                )
+                sendLoggedToolResponse(call, "ok", "Stopping live capture session now.")
                 viewModelScope.launch {
                     delay(1200L) // Let Gemini finish its brief spoken goodbye
                     stopLiveSession()
@@ -505,12 +475,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             -> executeHermesToolCall(call)
 
             else -> {
-                geminiClient.sendToolResponse(
-                    callId = call.id,
-                    toolName = call.name,
-                    status = "error",
-                    message = "Unsupported tool: ${call.name}",
-                )
+                sendLoggedToolResponse(call, "error", "Unsupported tool: ${call.name}")
             }
         }
     }
@@ -539,6 +504,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 Log.i(TAG, "Dropping stale Hermes toolResponse for ${call.name} after session change")
                 return@launch
             }
+            Log.i(TAG, "Voice tool ${call.name} -> ${response.optString("status", "ok")}: ${response.optString("result").ifBlank { response.optString("error") }.take(180)}")
             val sent = geminiClient.sendToolResponse(
                 callId = call.id,
                 toolName = call.name,
@@ -1101,6 +1067,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         glassesManager.release()
         bluetoothAudioRouter.stopVoiceRouting()
         mockController.disableMockMode()
+    }
+
+    private fun sendLoggedToolResponse(call: GeminiToolCall, status: String, message: String) {
+        Log.i(TAG, "Voice tool ${call.name} -> $status: ${message.take(180)}")
+        geminiClient.sendToolResponse(
+            callId = call.id,
+            toolName = call.name,
+            status = status,
+            message = message,
+        )
     }
 
     private fun isGeminiLiveSessionActive(): Boolean {

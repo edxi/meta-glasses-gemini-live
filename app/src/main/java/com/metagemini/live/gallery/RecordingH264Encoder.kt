@@ -23,23 +23,41 @@ class RecordingH264Encoder(
     private var lastPresentationTimeUs = 0L
 
     @Synchronized
-    fun encodeI420(i420: ByteArray, frameWidth: Int, frameHeight: Int, presentationTimeUs: Long) {
-        if (frameWidth <= 0 || frameHeight <= 0) return
+    fun encodeI420(i420: ByteArray, frameWidth: Int, frameHeight: Int, presentationTimeUs: Long): Boolean {
+        if (frameWidth <= 0 || frameHeight <= 0) return false
         if (codec == null || width != frameWidth || height != frameHeight) {
-            if (!start(frameWidth, frameHeight)) return
+            if (!start(frameWidth, frameHeight)) return false
         }
-        val mediaCodec = codec ?: return
-        try {
-            val inputIndex = mediaCodec.dequeueInputBuffer(10_000)
-            if (inputIndex >= 0) {
-                val queued = queueInputFrame(mediaCodec, inputIndex, i420, frameWidth, frameHeight, presentationTimeUs)
-                if (queued) {
-                    lastPresentationTimeUs = presentationTimeUs
+        val mediaCodec = codec ?: return false
+        return try {
+            drain(mediaCodec, endOfStream = false, deadlineNs = 0L)
+            var queued = false
+            for (attempt in 0 until INPUT_RETRY_COUNT) {
+                val inputIndex = mediaCodec.dequeueInputBuffer(INPUT_DEQUEUE_TIMEOUT_US)
+                if (inputIndex >= 0) {
+                    queued = queueInputFrame(
+                        mediaCodec,
+                        inputIndex,
+                        i420,
+                        frameWidth,
+                        frameHeight,
+                        presentationTimeUs,
+                    )
+                    if (queued) {
+                        lastPresentationTimeUs = presentationTimeUs
+                    }
+                    break
+                }
+                drain(mediaCodec, endOfStream = false, deadlineNs = 0L, firstPollTimeoutUs = OUTPUT_RETRY_WAIT_US)
+                if (attempt == INPUT_RETRY_COUNT - 1) {
+                    Log.w(TAG, "Dropping recording frame: encoder input buffer unavailable after retries")
                 }
             }
             drain(mediaCodec, endOfStream = false, deadlineNs = 0L)
+            queued
         } catch (t: Throwable) {
             Log.w(TAG, "H.264 record encode failed: ${t.message}")
+            false
         }
     }
 
@@ -149,9 +167,14 @@ class RecordingH264Encoder(
         }
     }
 
-    private fun drain(mediaCodec: MediaCodec, endOfStream: Boolean, deadlineNs: Long) {
+    private fun drain(
+        mediaCodec: MediaCodec,
+        endOfStream: Boolean,
+        deadlineNs: Long,
+        firstPollTimeoutUs: Long = if (endOfStream) 10_000L else OUTPUT_FIRST_POLL_US,
+    ) {
         val info = MediaCodec.BufferInfo()
-        val timeoutUs = if (endOfStream) 10_000L else 0L
+        var timeoutUs = firstPollTimeoutUs
         while (true) {
             if (endOfStream && deadlineNs > 0L && System.nanoTime() >= deadlineNs) {
                 Log.w(TAG, "Encoder EOS drain timed out")
@@ -176,6 +199,7 @@ class RecordingH264Encoder(
                         onSample(output, info)
                     }
                     mediaCodec.releaseOutputBuffer(index, false)
+                    timeoutUs = 0L
                     if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
                         return
                     }
@@ -224,5 +248,9 @@ class RecordingH264Encoder(
     companion object {
         private const val TAG = "RecordingH264Encoder"
         private const val EOS_TIMEOUT_NS = 2_000_000_000L
+        private const val INPUT_RETRY_COUNT = 3
+        private const val INPUT_DEQUEUE_TIMEOUT_US = 10_000L
+        private const val OUTPUT_FIRST_POLL_US = 5_000L
+        private const val OUTPUT_RETRY_WAIT_US = 8_000L
     }
 }

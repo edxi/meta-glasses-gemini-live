@@ -138,6 +138,7 @@ class GlassesSessionManager(
     @Volatile
     private var intentionalStop: Boolean = false
 
+    private val cameraLossGuard = UnexpectedCameraLossGuard()
     private val goLiveHevcDecoder = GoLiveHevcDecoder()
 
     val isCameraHeld: Boolean
@@ -205,6 +206,7 @@ class GlassesSessionManager(
         }
 
         intentionalStop = false
+        cameraLossGuard.resetForNewStart()
         _snapshot.value = _snapshot.value.copy(
             lastError = null,
             sessionState = DeviceSessionState.STARTING,
@@ -245,11 +247,16 @@ class GlassesSessionManager(
                 Log.i(TAG, "DeviceSession state -> $state")
                 _snapshot.value = _snapshot.value.copy(sessionState = state)
                 when (state) {
-                    DeviceSessionState.STARTED -> attachCameraIfNeeded(activeSession)
+                    DeviceSessionState.STARTED -> {
+                        cameraLossGuard.onSessionStarted()
+                        attachCameraIfNeeded(activeSession)
+                    }
                     DeviceSessionState.STOPPED -> {
-                        val unexpected = !intentionalStop && session === activeSession
+                        val unexpected = session === activeSession &&
+                            cameraLossGuard.shouldReportUnexpectedSessionStop(intentionalStop)
                         clearSessionReferences(activeSession)
                         if (unexpected && sessionMode == GlassesSessionMode.GEMINI_LIVE) {
+                            Log.w(TAG, "Unexpected DeviceSession STOPPED after stream was active")
                             onUnexpectedCameraLoss?.invoke()
                         }
                     }
@@ -296,11 +303,20 @@ class GlassesSessionManager(
             activeCamera.stream.state.collect { state ->
                 Log.i(TAG, "Camera stream state -> $state")
                 _snapshot.value = _snapshot.value.copy(streamState = state)
-                if (state == StreamState.STOPPED &&
-                    sessionMode == GlassesSessionMode.GEMINI_LIVE &&
-                    !intentionalStop
-                ) {
-                    onUnexpectedCameraLoss?.invoke()
+                when (state) {
+                    StreamState.STARTING -> cameraLossGuard.onStreamStarting()
+                    StreamState.STREAMING, StreamState.STARTED -> cameraLossGuard.onStreamStreaming()
+                    StreamState.STOPPED -> {
+                        if (sessionMode == GlassesSessionMode.GEMINI_LIVE &&
+                            cameraLossGuard.shouldReportUnexpectedStreamStop(intentionalStop)
+                        ) {
+                            Log.w(TAG, "Unexpected camera stream STOPPED after STREAMING")
+                            onUnexpectedCameraLoss?.invoke()
+                        } else {
+                            Log.i(TAG, "Ignoring stream STOPPED before STREAMING or during intentional stop")
+                        }
+                    }
+                    else -> Unit
                 }
             }
         }
@@ -455,15 +471,21 @@ class GlassesSessionManager(
     fun captureHighResSnapshot(onResult: (Result<CapturedGlassesPhoto>) -> Unit) {
         val activeCamera = camera
         if (activeCamera == null) {
+            Log.w(TAG, "captureHighResSnapshot failed: glasses camera stream is not active")
             onResult(Result.failure(IllegalStateException("Glasses camera stream is not active.")))
             return
         }
+        Log.i(TAG, "captureHighResSnapshot started")
         scope.launch {
             activeCamera.stream.capturePhoto()
                 .onSuccess { photoData ->
                     val captured = when (photoData) {
                         is PhotoData.Bitmap -> {
                             try {
+                                Log.i(
+                                    TAG,
+                                    "captureHighResSnapshot DAT Bitmap ${photoData.bitmap.width}x${photoData.bitmap.height}",
+                                )
                                 val galleryJpeg = VideoFrameConverter.bitmapToHighQualityJpeg(
                                     bitmap = photoData.bitmap,
                                     maxDimension = maxOf(photoData.bitmap.width, photoData.bitmap.height),
@@ -489,6 +511,7 @@ class GlassesSessionManager(
 
                         is PhotoData.HEIC -> {
                             val rawHeic = VideoFrameConverter.copyBufferBytes(photoData.data)
+                            Log.i(TAG, "captureHighResSnapshot DAT HEIC bytes=${rawHeic.size}")
                             val geminiJpeg = VideoFrameConverter.imageBytesToHighQualityJpeg(
                                 encodedBytes = rawHeic,
                                 maxDimension = 1920,
@@ -521,15 +544,21 @@ class GlassesSessionManager(
                         onGeminiFrameJpeg(captured.geminiJpeg)
                         val sizeKb = ((captured.geminiJpeg.size + 512) / 1024).coerceAtLeast(1)
                         _snapshot.value = _snapshot.value.copy(lastSentFrameKb = sizeKb)
+                        Log.i(
+                            TAG,
+                            "captureHighResSnapshot succeeded mime=${captured.galleryMimeType} geminiJpeg=${captured.geminiJpeg.size}B gallery=${captured.galleryBytes.size}B",
+                        )
                         onResult(Result.success(captured))
                     } else {
                         val msg = "Captured photo could not be decoded to JPEG"
+                        Log.e(TAG, "captureHighResSnapshot failed: $msg")
                         _snapshot.value = _snapshot.value.copy(lastError = msg)
                         onResult(Result.failure(IllegalStateException(msg)))
                     }
                 }
                 .onFailure { error, _ ->
                     val msg = "Photo capture failed: ${error.description}"
+                    Log.e(TAG, "captureHighResSnapshot failed: $msg")
                     _snapshot.value = _snapshot.value.copy(lastError = msg)
                     onResult(Result.failure(IllegalStateException(msg)))
                 }
