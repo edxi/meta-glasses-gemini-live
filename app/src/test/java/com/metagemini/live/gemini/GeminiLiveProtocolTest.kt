@@ -53,7 +53,10 @@ class GeminiLiveProtocolTest {
             .getJSONArray("parts")
             .getJSONObject(0)
             .getString("text")
-        assertEquals("Be concise.", sysText)
+        assertTrue(sysText.startsWith("Be concise."))
+        assertTrue(sysText.contains("capture_high_res_photo"))
+        assertTrue(sysText.contains("start_video_recording"))
+        assertTrue(sysText.contains("set_video_streaming(false)"))
     }
 
     @Test
@@ -145,6 +148,8 @@ class GeminiLiveProtocolTest {
             listOf(
                 GeminiLiveProtocol.TOOL_CAPTURE_HIGH_RES_PHOTO,
                 GeminiLiveProtocol.TOOL_SET_VIDEO_STREAMING,
+                GeminiLiveProtocol.TOOL_START_VIDEO_RECORDING,
+                GeminiLiveProtocol.TOOL_STOP_VIDEO_RECORDING,
                 GeminiLiveProtocol.TOOL_STOP_LIVE_SESSION,
             ),
             names,
@@ -207,14 +212,16 @@ class GeminiLiveProtocolTest {
             listOf(
                 GeminiLiveProtocol.TOOL_CAPTURE_HIGH_RES_PHOTO,
                 GeminiLiveProtocol.TOOL_SET_VIDEO_STREAMING,
+                GeminiLiveProtocol.TOOL_START_VIDEO_RECORDING,
+                GeminiLiveProtocol.TOOL_STOP_VIDEO_RECORDING,
                 GeminiLiveProtocol.TOOL_STOP_LIVE_SESSION,
             ),
             disabledNames,
         )
-        assertEquals(
-            "Be concise.",
-            disabled.getJSONObject("systemInstruction").getJSONArray("parts").getJSONObject(0).getString("text"),
-        )
+        val disabledSys = disabled.getJSONObject("systemInstruction").getJSONArray("parts").getJSONObject(0).getString("text")
+        assertTrue(disabledSys.startsWith("Be concise."))
+        assertTrue(disabledSys.contains("start_video_recording"))
+        assertFalse(disabledSys.contains("ask_hermes"))
 
         val invalid = JSONObject(
             GeminiLiveProtocol.buildSetupMessage(
@@ -239,6 +246,8 @@ class GeminiLiveProtocolTest {
             listOf(
                 GeminiLiveProtocol.TOOL_CAPTURE_HIGH_RES_PHOTO,
                 GeminiLiveProtocol.TOOL_SET_VIDEO_STREAMING,
+                GeminiLiveProtocol.TOOL_START_VIDEO_RECORDING,
+                GeminiLiveProtocol.TOOL_STOP_VIDEO_RECORDING,
                 GeminiLiveProtocol.TOOL_STOP_LIVE_SESSION,
                 GeminiLiveProtocol.TOOL_ASK_HERMES,
                 GeminiLiveProtocol.TOOL_STEER_HERMES,
@@ -327,6 +336,8 @@ class GeminiLiveProtocolTest {
                 listOf(
                     GeminiLiveProtocol.TOOL_CAPTURE_HIGH_RES_PHOTO,
                     GeminiLiveProtocol.TOOL_SET_VIDEO_STREAMING,
+                    GeminiLiveProtocol.TOOL_START_VIDEO_RECORDING,
+                    GeminiLiveProtocol.TOOL_STOP_VIDEO_RECORDING,
                     GeminiLiveProtocol.TOOL_STOP_LIVE_SESSION,
                 ),
                 toolNames(setup),
@@ -387,6 +398,39 @@ class GeminiLiveProtocolTest {
             errorReply.getJSONObject("toolResponse").getJSONArray("functionResponses")
                 .getJSONObject(0).getJSONObject("response").getString("error"),
         )
+    }
+
+    @Test
+    fun `parseServerMessage handles start and stop video recording tool calls`() {
+        val incoming = """
+            {
+              "toolCall": {
+                "functionCalls": [
+                  { "id": "call-rec-1", "name": "start_video_recording", "args": {} },
+                  { "id": "call-rec-2", "name": "stop_video_recording", "args": {} }
+                ]
+              }
+            }
+        """.trimIndent()
+        val events = GeminiLiveProtocol.parseServerMessage(incoming)
+        assertEquals(1, events.size)
+        val req = events.first() as GeminiServerEvent.ToolCallRequest
+        assertEquals(2, req.calls.size)
+        assertEquals(GeminiLiveProtocol.TOOL_START_VIDEO_RECORDING, req.calls[0].name)
+        assertEquals("call-rec-1", req.calls[0].id)
+        assertEquals(GeminiLiveProtocol.TOOL_STOP_VIDEO_RECORDING, req.calls[1].name)
+        assertEquals("call-rec-2", req.calls[1].id)
+
+        val setup = JSONObject(GeminiLiveProtocol.buildSetupMessage(GeminiLiveConfig())).getJSONObject("setup")
+        val declarations = setup.getJSONArray("tools").getJSONObject(0).getJSONArray("functionDeclarations")
+        val start = (0 until declarations.length())
+            .map { declarations.getJSONObject(it) }
+            .first { it.getString("name") == GeminiLiveProtocol.TOOL_START_VIDEO_RECORDING }
+        assertTrue(start.getString("description").contains("MP4"))
+        val pause = (0 until declarations.length())
+            .map { declarations.getJSONObject(it) }
+            .first { it.getString("name") == GeminiLiveProtocol.TOOL_SET_VIDEO_STREAMING }
+        assertTrue(pause.getString("description").contains("fully released"))
     }
 
     private fun toolNames(setup: JSONObject): List<String> {

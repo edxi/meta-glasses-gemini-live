@@ -76,5 +76,11 @@ data class GeminiLiveConfig(
                 "yourself from the live audio and video stream. Delegate computer, server, file, command, or complex " +
                 "agent tasks to ask_hermes. If Hermes is already working on a task, use steer_hermes to change, extend, " +
                 "or redirect it, and use cancel_hermes only when the user wants that task stopped with nothing in its place."
+
+        const val GLASSES_TOOL_GUIDANCE =
+            "Glasses tools: capture_high_res_photo takes a still, sends it into the conversation, and saves it to the phone Gallery. " +
+                "start_video_recording and stop_video_recording save an MP4 of the live glasses camera to the phone Gallery. " +
+                "set_video_streaming(false) pauses video and fully releases the glasses camera so the user can use the native shutter; " +
+                "voice conversation continues. set_video_streaming(true) re-acquires the camera. If the camera is paused, ask to resume it before capturing or recording."
     }
 }

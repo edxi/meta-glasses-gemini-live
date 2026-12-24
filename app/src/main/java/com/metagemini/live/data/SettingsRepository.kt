@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import com.meta.wearable.dat.camera.types.VideoQuality
 import com.metagemini.live.BuildConfig
+import com.metagemini.live.gallery.RecordingAudioMode
 import com.metagemini.live.gemini.GeminiLiveConfig
 import com.metagemini.live.gemini.GeminiMediaResolution
 import com.metagemini.live.hermes.HermesBridgeUrls
@@ -98,6 +99,14 @@ class SettingsRepository internal constructor(
         return prefs.getInt(KEY_USB_STREAM_PORT, DEFAULT_USB_STREAM_PORT)
     }
 
+    fun loadRecordingAudioMode(): RecordingAudioMode {
+        return RecordingAudioMode.fromStorage(prefs.getString(KEY_RECORDING_AUDIO_MODE, RecordingAudioMode.DEFAULT.storageValue))
+    }
+
+    fun saveRecordingAudioMode(mode: RecordingAudioMode) {
+        prefs.edit().putString(KEY_RECORDING_AUDIO_MODE, mode.storageValue).apply()
+    }
+
     companion object {
         const val DEFAULT_GLASSES_STREAM_FPS = 15
         const val DEFAULT_MEETING_STREAM_FPS = 24
@@ -119,6 +128,7 @@ class SettingsRepository internal constructor(
         private const val KEY_USB_STREAM_PORT = "usb_stream_port"
         private const val KEY_HERMES_BRIDGE_URL = "hermes_bridge_url"
         private const val KEY_HERMES_BRIDGE_TOKEN = "hermes_bridge_token"
+        private const val KEY_RECORDING_AUDIO_MODE = "recording_audio_mode"
         internal const val PREFS_NAME = "meta_gemini_settings"
     }
 }

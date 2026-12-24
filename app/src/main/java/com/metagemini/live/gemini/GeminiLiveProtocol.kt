@@ -32,6 +32,8 @@ object GeminiLiveProtocol {
 
     const val TOOL_CAPTURE_HIGH_RES_PHOTO = "capture_high_res_photo"
     const val TOOL_SET_VIDEO_STREAMING = "set_video_streaming"
+    const val TOOL_START_VIDEO_RECORDING = "start_video_recording"
+    const val TOOL_STOP_VIDEO_RECORDING = "stop_video_recording"
     const val TOOL_STOP_LIVE_SESSION = "stop_live_session"
     const val TOOL_ASK_HERMES = HermesBridgeClient.TOOL_ASK_HERMES
     const val TOOL_STEER_HERMES = HermesBridgeClient.TOOL_STEER_HERMES
@@ -83,13 +85,18 @@ object GeminiLiveProtocol {
     }
 
     fun effectiveSystemInstruction(config: GeminiLiveConfig): String {
-        val base = config.systemInstruction.trim()
-        if (!config.isHermesBridgeEnabled) return base
-        return if (base.isBlank()) {
-            GeminiLiveConfig.HERMES_DELEGATION_GUIDANCE
-        } else {
-            "$base ${GeminiLiveConfig.HERMES_DELEGATION_GUIDANCE}"
+        var text = config.systemInstruction.trim()
+        if (config.enableVoiceTools) {
+            text = appendGuidance(text, GeminiLiveConfig.GLASSES_TOOL_GUIDANCE)
         }
+        if (config.isHermesBridgeEnabled) {
+            text = appendGuidance(text, GeminiLiveConfig.HERMES_DELEGATION_GUIDANCE)
+        }
+        return text
+    }
+
+    private fun appendGuidance(base: String, guidance: String): String {
+        return if (base.isBlank()) guidance else "$base $guidance"
     }
 
     private fun buildToolsArray(config: GeminiLiveConfig): JSONArray? {
@@ -109,14 +116,14 @@ object GeminiLiveProtocol {
             .put("name", TOOL_CAPTURE_HIGH_RES_PHOTO)
             .put(
                 "description",
-                "Captures a full-resolution still photo from the user's Meta glasses camera and immediately sends it into the live conversation. Call this when the user asks for a closer look, asks to read tiny print, or says to take a high-res photo.",
+                "Captures a full-resolution still photo from the user's Meta glasses camera, sends it into the live conversation, and also saves it to the phone Gallery. Call this when the user asks for a closer look, asks to read tiny print, or says to take a high-res photo.",
             )
 
         val setVideoDecl = JSONObject()
             .put("name", TOOL_SET_VIDEO_STREAMING)
             .put(
                 "description",
-                "Pauses or resumes sending live camera frames from the Meta glasses to Gemini while keeping voice conversation active.",
+                "Pauses or resumes the Meta glasses camera during Go Live. When enabled is false, live frames stop and the DAT camera is fully released so the user can take native glasses photos or videos with the physical shutter, while voice conversation stays active. When enabled is true, the glasses camera is re-acquired and frames resume.",
             )
             .put(
                 "parameters",
@@ -128,10 +135,27 @@ object GeminiLiveProtocol {
                             "enabled",
                             JSONObject()
                                 .put("type", "BOOLEAN")
-                                .put("description", "True to resume camera video frames, false to pause them."),
+                                .put(
+                                    "description",
+                                    "True to re-acquire the glasses camera and resume video frames, false to release the camera hardware while keeping voice conversation alive.",
+                                ),
                         ),
                     )
                     .put("required", JSONArray().put("enabled")),
+            )
+
+        val startRecordingDecl = JSONObject()
+            .put("name", TOOL_START_VIDEO_RECORDING)
+            .put(
+                "description",
+                "Starts recording the live Meta glasses video stream to an MP4 file in the phone Gallery. Call this when the user asks to record video, start filming, or save a clip.",
+            )
+
+        val stopRecordingDecl = JSONObject()
+            .put("name", TOOL_STOP_VIDEO_RECORDING)
+            .put(
+                "description",
+                "Stops the in-progress glasses video recording, finalizes the MP4, and publishes it to the phone Gallery. Returns the saved duration and status.",
             )
 
         val stopSessionDecl = JSONObject()
@@ -144,6 +168,8 @@ object GeminiLiveProtocol {
         declarations
             .put(capturePhotoDecl)
             .put(setVideoDecl)
+            .put(startRecordingDecl)
+            .put(stopRecordingDecl)
             .put(stopSessionDecl)
     }
 
