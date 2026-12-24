@@ -13,6 +13,7 @@ import kotlin.math.roundToInt
 data class EncodedVideoFrame(
     val previewBitmap: Bitmap,
     val geminiJpeg: ByteArray?,
+    val previewJpeg: ByteArray,
 )
 
 /**
@@ -163,6 +164,7 @@ object VideoFrameConverter {
         return EncodedVideoFrame(
             previewBitmap = previewBitmap,
             geminiJpeg = geminiJpeg,
+            previewJpeg = directJpeg,
         )
     }
 

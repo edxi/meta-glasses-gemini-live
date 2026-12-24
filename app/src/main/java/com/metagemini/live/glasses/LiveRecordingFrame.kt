@@ -26,4 +26,6 @@ data class CapturedGlassesPhoto(
     val galleryBytes: ByteArray,
     val galleryMimeType: String,
     val jpegFallbackBytes: ByteArray,
+    val usedLiveFrameFallback: Boolean = false,
+    val captureFailureReason: String? = null,
 )

@@ -1116,9 +1116,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             preferredMimeType = captured.galleryMimeType,
         )
         val galleryNote = save.userMessage()
+        val prefix = if (captured.usedLiveFrameFallback) {
+            val reason = captured.captureFailureReason ?: "DAT high-res photo timed out or failed"
+            "$reason. Saved the latest live video frame to Pictures/MetaGlasses as a fallback and sent it to Gemini."
+        } else {
+            "High-resolution photo captured from Meta glasses and streamed into the session."
+        }
         return SavedCaptureUi(
-            toolMessage = "High-resolution photo captured from Meta glasses and streamed into the session. $galleryNote",
-            uiMessage = if (save.saved) {
+            toolMessage = "$prefix $galleryNote",
+            uiMessage = if (captured.usedLiveFrameFallback) {
+                "DAT photo timed out/failed; saved latest live frame to Gallery. $galleryNote"
+            } else if (save.saved) {
                 "HD snapshot sent to Gemini. $galleryNote"
             } else {
                 "HD snapshot sent to Gemini. $galleryNote"

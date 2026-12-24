@@ -139,6 +139,7 @@ class GlassesSessionManager(
     private var intentionalStop: Boolean = false
 
     private val cameraLossGuard = UnexpectedCameraLossGuard()
+    private val liveFrameCache = LiveFrameCache()
     private val goLiveHevcDecoder = GoLiveHevcDecoder()
 
     val isCameraHeld: Boolean
@@ -385,6 +386,7 @@ class GlassesSessionManager(
             ) ?: return
 
             _previewBitmap.value = processed.previewBitmap
+            liveFrameCache.offer(processed.previewJpeg, now)
 
             val jpegForGemini = processed.geminiJpeg
             if (jpegForGemini != null && jpegForGemini.isNotEmpty()) {
@@ -540,28 +542,65 @@ class GlassesSessionManager(
                         }
                     }
 
-                    if (captured != null && captured.geminiJpeg.isNotEmpty()) {
-                        onGeminiFrameJpeg(captured.geminiJpeg)
-                        val sizeKb = ((captured.geminiJpeg.size + 512) / 1024).coerceAtLeast(1)
-                        _snapshot.value = _snapshot.value.copy(lastSentFrameKb = sizeKb)
-                        Log.i(
-                            TAG,
-                            "captureHighResSnapshot succeeded mime=${captured.galleryMimeType} geminiJpeg=${captured.geminiJpeg.size}B gallery=${captured.galleryBytes.size}B",
-                        )
-                        onResult(Result.success(captured))
-                    } else {
-                        val msg = "Captured photo could not be decoded to JPEG"
-                        Log.e(TAG, "captureHighResSnapshot failed: $msg")
-                        _snapshot.value = _snapshot.value.copy(lastError = msg)
-                        onResult(Result.failure(IllegalStateException(msg)))
-                    }
+                    completeCapture(
+                        highResPhoto = captured,
+                        captureError = if (captured == null || captured.geminiJpeg.isEmpty()) {
+                            "Captured photo could not be decoded to JPEG"
+                        } else {
+                            null
+                        },
+                        onResult = onResult,
+                    )
                 }
                 .onFailure { error, _ ->
-                    val msg = "Photo capture failed: ${error.description}"
-                    Log.e(TAG, "captureHighResSnapshot failed: $msg")
-                    _snapshot.value = _snapshot.value.copy(lastError = msg)
-                    onResult(Result.failure(IllegalStateException(msg)))
+                    completeCapture(
+                        highResPhoto = null,
+                        captureError = "Photo capture failed: ${error.description}",
+                        onResult = onResult,
+                    )
                 }
+        }
+    }
+
+    private fun completeCapture(
+        highResPhoto: CapturedGlassesPhoto?,
+        captureError: String?,
+        onResult: (Result<CapturedGlassesPhoto>) -> Unit,
+    ) {
+        val decision = PhotoCaptureFallback.resolve(
+            highResPhoto = highResPhoto,
+            captureError = captureError,
+            streamActive = camera != null && _snapshot.value.isStreaming,
+            liveFrame = liveFrameCache.recent(System.currentTimeMillis()),
+        )
+        when (decision) {
+            is PhotoCaptureDecision.HighRes -> {
+                val captured = decision.photo
+                onGeminiFrameJpeg(captured.geminiJpeg)
+                val sizeKb = ((captured.geminiJpeg.size + 512) / 1024).coerceAtLeast(1)
+                _snapshot.value = _snapshot.value.copy(lastSentFrameKb = sizeKb)
+                Log.i(
+                    TAG,
+                    "captureHighResSnapshot succeeded mime=${captured.galleryMimeType} geminiJpeg=${captured.geminiJpeg.size}B gallery=${captured.galleryBytes.size}B",
+                )
+                onResult(Result.success(captured))
+            }
+            is PhotoCaptureDecision.LiveFrameFallback -> {
+                val captured = decision.photo
+                onGeminiFrameJpeg(captured.geminiJpeg)
+                val sizeKb = ((captured.geminiJpeg.size + 512) / 1024).coerceAtLeast(1)
+                _snapshot.value = _snapshot.value.copy(lastSentFrameKb = sizeKb)
+                Log.w(
+                    TAG,
+                    "captureHighResSnapshot falling back to live frame after: ${decision.reason}; jpeg=${captured.geminiJpeg.size}B",
+                )
+                onResult(Result.success(captured))
+            }
+            is PhotoCaptureDecision.Failed -> {
+                Log.e(TAG, "captureHighResSnapshot failed: ${decision.message}")
+                _snapshot.value = _snapshot.value.copy(lastError = decision.message)
+                onResult(Result.failure(IllegalStateException(decision.message)))
+            }
         }
     }
 
@@ -608,12 +647,16 @@ class GlassesSessionManager(
                     false
                 }
                 _previewBitmap.value = bitmap
+                val liveJpeg = VideoFrameConverter.bitmapToHighQualityJpeg(
+                    bitmap = bitmap,
+                    maxDimension = geminiMaxDimension,
+                    jpegQuality = geminiJpegQuality,
+                )
+                if (liveJpeg.isNotEmpty()) {
+                    liveFrameCache.offer(liveJpeg, now)
+                }
                 if (shouldSendToGemini) {
-                    val jpeg = VideoFrameConverter.bitmapToHighQualityJpeg(
-                        bitmap = bitmap,
-                        maxDimension = geminiMaxDimension,
-                        jpegQuality = geminiJpegQuality,
-                    )
+                    val jpeg = liveJpeg
                     if (jpeg.isNotEmpty()) {
                         onGeminiFrameJpeg(jpeg)
                         val sizeKb = ((jpeg.size + 512) / 1024).coerceAtLeast(1)
@@ -689,6 +732,7 @@ class GlassesSessionManager(
         fpsWindowStartMs = 0L
         fpsFrameCount = 0
         goLiveHevcDecoder.reset()
+        liveFrameCache.clear()
         _previewBitmap.value = null
         _snapshot.value = _snapshot.value.copy(
             sessionState = DeviceSessionState.STOPPED,
