@@ -446,8 +446,14 @@ fun GlassesConnectionSheet(
                         fontSize = 13.sp,
                     )
                     Text(
-                        text = "Glasses camera permission: ${if (uiState.glasses.cameraPermissionGranted) "Granted" else "Not granted"}",
-                        color = if (uiState.glasses.cameraPermissionGranted) Color(0xFF34D399) else Color(0xFFFBBF24),
+                        text = "Glasses camera permission: ${
+                            uiState.glasses.cameraPermissionState.displayLabel(uiState.glasses.connectedDeviceCount)
+                        }",
+                        color = when (uiState.glasses.cameraPermissionState) {
+                            com.metagemini.live.glasses.CameraPermissionState.GRANTED -> Color(0xFF34D399)
+                            com.metagemini.live.glasses.CameraPermissionState.DENIED -> Color(0xFFFBBF24)
+                            com.metagemini.live.glasses.CameraPermissionState.UNKNOWN -> Color(0xFF93C5FD)
+                        },
                         fontSize = 13.sp,
                     )
                     Text(

@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -129,10 +130,7 @@ class MainActivity : ComponentActivity() {
                             granted = status == PermissionStatus.Granted,
                         )
                     }.onFailure { error, _ ->
-                        viewModel.onDatCameraPermissionResult(
-                            granted = false,
-                            errorMessage = "DAT camera permission error: ${error.description}",
-                        )
+                        viewModel.onDatCameraPermissionRequestFailed(error)
                     }
                 }
 
@@ -242,6 +240,19 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        viewModel.onAppForegrounded()
+    }
+
+    override fun onDestroy() {
+        if (isFinishing) {
+            Log.i(TAG, "MainActivity finishing; tearing down DAT session")
+            viewModel.teardownForProcessExit("activity-destroy")
+        }
+        super.onDestroy()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
@@ -287,5 +298,9 @@ class MainActivity : ComponentActivity() {
 
     private fun hasPermission(permission: String): Boolean {
         return ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
+    }
+
+    companion object {
+        private const val TAG = "MainActivity"
     }
 }
