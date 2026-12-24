@@ -3,6 +3,8 @@ package com.metagemini.live.voice
 enum class VoiceTriggerAction {
     START_LIVE_CAPTURE,
     CAPTURE_HIGH_RES_PHOTO,
+    START_VIDEO_RECORDING,
+    STOP_VIDEO_RECORDING,
     STOP_LIVE_CAPTURE,
 }
 
@@ -30,6 +32,19 @@ object VoiceCommandMatcher {
         "take a picture",
         "take snapshot",
         "closer look",
+    )
+
+    val DEFAULT_START_RECORDING_PHRASES = listOf(
+        "start recording",
+        "start video recording",
+        "record video",
+        "start filming",
+    )
+
+    val DEFAULT_STOP_RECORDING_PHRASES = listOf(
+        "stop recording",
+        "stop video recording",
+        "stop filming",
     )
 
     val DEFAULT_STOP_PHRASES = listOf(
@@ -70,8 +85,14 @@ object VoiceCommandMatcher {
             if (DEFAULT_STOP_PHRASES.any { phrase -> containsWholePhrase(text, phrase) }) {
                 return VoiceTriggerAction.STOP_LIVE_CAPTURE
             }
+            if (DEFAULT_STOP_RECORDING_PHRASES.any { phrase -> containsWholePhrase(text, phrase) }) {
+                return VoiceTriggerAction.STOP_VIDEO_RECORDING
+            }
             if (startPhrases.any { phrase -> containsWholePhrase(text, phrase) }) {
                 return VoiceTriggerAction.START_LIVE_CAPTURE
+            }
+            if (DEFAULT_START_RECORDING_PHRASES.any { phrase -> containsWholePhrase(text, phrase) }) {
+                return VoiceTriggerAction.START_VIDEO_RECORDING
             }
             if (DEFAULT_CAPTURE_PHOTO_PHRASES.any { phrase -> containsWholePhrase(text, phrase) }) {
                 return VoiceTriggerAction.CAPTURE_HIGH_RES_PHOTO

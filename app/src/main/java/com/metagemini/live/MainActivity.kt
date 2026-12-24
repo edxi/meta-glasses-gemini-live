@@ -186,6 +186,7 @@ class MainActivity : ComponentActivity() {
                     },
                     onToggleMute = { viewModel.toggleMute() },
                     onToggleVideoToGemini = { viewModel.toggleVideoToGemini() },
+                    onToggleVideoRecording = { viewModel.toggleVideoRecording() },
                     onCaptureHdSnapshot = { viewModel.captureAndAskAboutView() },
                     onSendTextPrompt = { viewModel.sendTextPrompt(it) },
                     onOpenGlassesSheet = { showGlassesSheet = true },

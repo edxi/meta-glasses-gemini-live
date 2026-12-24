@@ -39,6 +39,7 @@ import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.BluetoothAudio
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.FiberManualRecord
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
@@ -91,6 +92,7 @@ fun LiveHudScreen(
     onToggleVoiceStandby: () -> Unit,
     onToggleMute: () -> Unit,
     onToggleVideoToGemini: () -> Unit,
+    onToggleVideoRecording: () -> Unit,
     onCaptureHdSnapshot: () -> Unit,
     onSendTextPrompt: (String) -> Unit,
     onOpenGlassesSheet: () -> Unit,
@@ -234,6 +236,23 @@ fun LiveHudScreen(
                         icon = Icons.Rounded.AutoAwesome,
                         text = "${uiState.geminiStats.videoFramesSent} HD$kbSuffix",
                         tint = Color(0xFFA78BFA),
+                    )
+                }
+
+                if (uiState.isCameraReleased) {
+                    TelemetryChip(
+                        icon = Icons.Rounded.VideocamOff,
+                        text = "CAM RELEASED",
+                        tint = Color(0xFFFDE68A),
+                    )
+                }
+
+                if (uiState.isVideoRecording) {
+                    val seconds = (uiState.recordingElapsedMs / 1000L).coerceAtLeast(0L)
+                    TelemetryChip(
+                        icon = Icons.Rounded.FiberManualRecord,
+                        text = "REC ${seconds}s",
+                        tint = Color(0xFFEF4444),
                     )
                 }
             }
@@ -444,9 +463,10 @@ fun LiveHudScreen(
                         }
                     }
 
-                    // Video-to-Gemini Privacy Toggle
+                    // Video-to-Gemini / DAT camera release toggle
                     FilledTonalIconButton(
                         onClick = onToggleVideoToGemini,
+                        enabled = uiState.isSessionActive && !uiState.meetingPreviewActive,
                         colors = IconButtonDefaults.filledTonalIconButtonColors(
                             containerColor = if (uiState.isVideoToGeminiEnabled) Color(0xFF1F2937) else Color(0xFF78350F),
                             contentColor = if (uiState.isVideoToGeminiEnabled) Color(0xFF34D399) else Color(0xFFFDE68A),
@@ -458,8 +478,36 @@ fun LiveHudScreen(
                             } else {
                                 Icons.Rounded.VideocamOff
                             },
-                            contentDescription = "Toggle Video to Gemini",
+                            contentDescription = if (uiState.isCameraReleased) {
+                                "Resume glasses camera"
+                            } else {
+                                "Release glasses camera"
+                            },
                         )
+                    }
+
+                    if (uiState.isSessionActive && !uiState.meetingPreviewActive) {
+                        FilledTonalIconButton(
+                            onClick = onToggleVideoRecording,
+                            enabled = uiState.isVideoRecording || uiState.glasses.isStreaming,
+                            colors = IconButtonDefaults.filledTonalIconButtonColors(
+                                containerColor = if (uiState.isVideoRecording) Color(0xFF7F1D1D) else Color(0xFF1F2937),
+                                contentColor = if (uiState.isVideoRecording) Color(0xFFFCA5A5) else Color.White,
+                            ),
+                        ) {
+                            Icon(
+                                imageVector = if (uiState.isVideoRecording) {
+                                    Icons.Rounded.Stop
+                                } else {
+                                    Icons.Rounded.FiberManualRecord
+                                },
+                                contentDescription = if (uiState.isVideoRecording) {
+                                    "Stop Gallery recording"
+                                } else {
+                                    "Record video to Gallery"
+                                },
+                            )
+                        }
                     }
 
                     // Primary Start / Stop Live Button
@@ -507,7 +555,7 @@ fun LiveHudScreen(
                         }
                     }
 
-                    // High-Res Snapshot to Gemini
+                    // High-Res Snapshot to Gemini + Gallery
                     FilledTonalIconButton(
                         onClick = onCaptureHdSnapshot,
                         enabled = uiState.glasses.isStreaming,
@@ -518,7 +566,7 @@ fun LiveHudScreen(
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.CameraAlt,
-                            contentDescription = "Send HD Snapshot to Gemini",
+                            contentDescription = "Capture photo to Gemini and Gallery",
                         )
                     }
                 }
@@ -583,6 +631,8 @@ private fun LiveCameraBackdrop(
                 val isRegistered = uiState.glasses.registrationState == RegistrationState.REGISTERED ||
                     uiState.mockDevice.isPaired
                 val statusHint = when {
+                    uiState.isCameraReleased ->
+                        "Camera released for native glasses capture. Voice conversation stays active. Tap the camera icon to resume live video."
                     uiState.config.apiKey.isBlank() ->
                         "Step 1: Add your Gemini API key in Settings (top-right)."
                     !isRegistered ->
@@ -779,7 +829,7 @@ private fun VoiceTriggerStandbyBar(
 
     val label = when {
         uiState.isSessionActive ->
-            "Voice active · Say \"Take a photo\" or \"Stop live capture\""
+            "Voice active · Say \"Take a photo\", \"Start recording\", or \"Stop live capture\""
         enabled && listening ->
             "Voice Trigger Armed · Say \"$wakeHint\" or \"Start live capture\""
         enabled ->

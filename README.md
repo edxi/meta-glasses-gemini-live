@@ -7,7 +7,9 @@ An Android companion app (Kotlin + Jetpack Compose) for **Meta non-display AI gl
 - **High-Fidelity Live Glasses Camera Feed**: Connects to paired Meta AI glasses via the Meta Wearables DAT SDK (`mwdat-core` + `mwdat-camera`) at **HIGH (`720×1280`)** resolution and **15 FPS** default (configurable down to 7 FPS for maximum Bluetooth bitrate per frame). Encodes raw YUV directly to a **single-pass 92% JPEG at native resolution** (zero double-JPEG compression or downscaling), configures Gemini Live with **`MEDIA_RESOLUTION_HIGH`** + sliding-window `contextWindowCompression` (removing the 2-minute video session cutoff), and supports full-resolution Bitmap/HEIC snapshot capture at 95% JPEG.
 - **Real-Time Voice Conversation**: Full-duplex 16 kHz PCM microphone capture (with hardware AEC/NS) and 24 kHz PCM voice playback with instant barge-in interruption handling (`interrupted` flushes queued playback immediately).
 - **Automatic Glasses Bluetooth Audio Routing**: Routes voice input/output through the Meta glasses' microphone array and open-ear speakers via Bluetooth HFP/SCO or BLE Audio when connected, with automatic phone fallback.
-- **Live Conversation HUD**: Translucent real-time transcript overlay displaying both user input transcription and Gemini spoken output transcription, plus optional text follow-ups and on-demand high-resolution photo capture (`camera.stream.capturePhoto()`).
+- **Live Conversation HUD**: Translucent real-time transcript overlay displaying both user input transcription and Gemini spoken output transcription, plus optional text follow-ups and on-demand high-resolution photo capture (`camera.stream.capturePhoto()`). Captured stills are also saved to the phone Gallery under `Pictures/MetaGlasses`.
+- **Gallery Photo & MP4 Recording**: High-res snapshots keep flowing to Gemini Live and are written to MediaStore (`IMG_yyyyMMdd_HHmmss.jpg` / `.heic`). Voice tools `start_video_recording` and `stop_video_recording` mux the live glasses stream into `Movies/MetaGlasses/VID_yyyyMMdd_HHmmss.mp4`. Recordings are video-only so Bluetooth HFP / Gemini Live mic capture stays exclusive and glitch-free.
+- **True Camera Pause**: `set_video_streaming(false)` (and the HUD camera toggle) now fully releases the Meta DAT camera session while Gemini Live voice stays connected, so the native glasses shutter can take photos/videos. `set_video_streaming(true)` re-acquires the camera and resumes frames.
 - **Zero-Backend Direct Connection**: Connects directly from your phone to the Gemini Live WebSocket endpoint using your Google AI Studio API key.
 - **Test Without Physical Glasses (MockDeviceKit)**: Built-in `mwdat-mockdevice` controller lets you simulate paired Ray-Ban Meta glasses using your Android phone's back camera.
 - **Meeting Preview (macOS video meetings)**: One-tap camera-only mode that skips Gemini Live, Bluetooth HFP/SCO, and JPEG uploads so Bluetooth Classic stays available for glasses video. Fullscreen HUD-free preview for `scrcpy` window sharing, plus an optional localhost USB elementary stream for `ffplay` / OBS.
@@ -20,8 +22,12 @@ app/src/main/java/com/metagemini/live/
 ├── MainActivity.kt                 # Edge-to-edge Compose host, runtime + DAT permission launchers
 ├── glasses/
 │   ├── GlassesSessionManager.kt    # DAT DeviceSession, Camera attach, Stream lifecycle & capturePhoto
+│   ├── LiveCameraStreamingController.kt # Pause/resume DAT camera without dropping Gemini Live voice
 │   ├── MockGlassesController.kt    # MockDeviceKit helper (simulates Ray-Ban Meta with phone camera)
 │   └── VideoFrameConverter.kt      # I420 -> NV21 -> Bitmap & downscaled JPEG for Gemini Live
+├── gallery/
+│   ├── GalleryMediaStore.kt        # MediaStore photo/video publish into Pictures|Movies/MetaGlasses
+│   └── GalleryVideoRecorder.kt     # YUV/HEVC -> MP4 recording for Go Live
 ├── audio/
 │   ├── BluetoothAudioRouter.kt     # Routes communication audio to Meta glasses over Bluetooth SCO/BLE
 │   └── VoiceAudioEngine.kt         # 16kHz PCM capture + 24kHz PCM playback + AEC/NS + barge-in flush
@@ -71,7 +77,7 @@ app/src/main/java/com/metagemini/live/
    - Tap the **Voice Trigger** bar at the top of the HUD to arm [`HandsFreeVoiceTrigger`](app/src/main/java/com/metagemini/live/voice/HandsFreeVoiceTrigger.kt) over your glasses' Bluetooth microphone.
    - Say **"Hey Gemini"**, **"Start live capture"**, **"Go live"**, **"Look at this"**, or your own custom wake phrase from Settings — the app chimes, cleanly hands off the mic to `VoiceAudioEngine`, and starts high-fidelity live glasses streaming + Gemini Live automatically.
 3. **In-Conversation Voice Commands (Gemini Live Function Calling)**
-   - While live with Gemini, say naturally: *"Take a closer high-res photo"* (`capture_high_res_photo`), *"Pause the camera"* / *"Turn the camera back on"* (`set_video_streaming`), or *"Stop live capture"* (`stop_live_session`).
+   - While live with Gemini, say naturally: *"Take a closer high-res photo"* (`capture_high_res_photo`), *"Start recording"* / *"Stop recording"* (`start_video_recording` / `stop_video_recording`), *"Pause the camera"* / *"Turn the camera back on"* (`set_video_streaming`), or *"Stop live capture"* (`stop_live_session`).
 
 ## Optional Hermes Tool Bridge
 

@@ -30,6 +30,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import com.metagemini.live.gallery.DetectedImageFormat
+import com.metagemini.live.gallery.GalleryMediaNames
 
 enum class GlassesSessionMode {
     GEMINI_LIVE,
@@ -123,6 +125,15 @@ class GlassesSessionManager(
 
     @Volatile
     var compressVideo: Boolean = false
+
+    @Volatile
+    var liveRecordingEnabled: Boolean = false
+
+    @Volatile
+    var onLiveRecordingFrame: ((LiveRecordingFrame) -> Unit)? = null
+
+    val isCameraHeld: Boolean
+        get() = session != null || camera != null
 
     init {
         scope.launch {
@@ -311,6 +322,12 @@ class GlassesSessionManager(
             processMeetingPreviewFrame(frame)
             return
         }
+        offerLiveRecordingFrame(frame)
+        if (frame.isCompressed) {
+            // Go Live normally requests decoded YUV. If DAT still delivers HEVC, keep recording
+            // alive and skip the I420 preview path rather than mis-decoding compressed bytes.
+            return
+        }
         if (!isDecodingFrame.compareAndSet(false, true)) return
         try {
             val now = System.currentTimeMillis()
@@ -412,8 +429,10 @@ class GlassesSessionManager(
     /**
      * Captures a full-resolution still photo from the active glasses stream (supporting both
      * Bitmap and HEIC outputs) and forwards it to Gemini Live at 95% JPEG quality (up to 1920px).
+     * Original HEIC bytes or a full-resolution JPEG are also returned so the caller can save
+     * them to the phone Gallery without blocking Gemini Live.
      */
-    fun captureHighResSnapshot(onResult: (Result<ByteArray>) -> Unit) {
+    fun captureHighResSnapshot(onResult: (Result<CapturedGlassesPhoto>) -> Unit) {
         val activeCamera = camera
         if (activeCamera == null) {
             onResult(Result.failure(IllegalStateException("Glasses camera stream is not active.")))
@@ -422,28 +441,61 @@ class GlassesSessionManager(
         scope.launch {
             activeCamera.stream.capturePhoto()
                 .onSuccess { photoData ->
-                    val jpeg = when (photoData) {
-                        is PhotoData.Bitmap -> VideoFrameConverter.bitmapToHighQualityJpeg(
-                            bitmap = photoData.bitmap,
-                            maxDimension = 1920,
-                            jpegQuality = 95,
-                        )
+                    val captured = when (photoData) {
+                        is PhotoData.Bitmap -> {
+                            val galleryJpeg = VideoFrameConverter.bitmapToHighQualityJpeg(
+                                bitmap = photoData.bitmap,
+                                maxDimension = maxOf(photoData.bitmap.width, photoData.bitmap.height),
+                                jpegQuality = 95,
+                            )
+                            val geminiJpeg = VideoFrameConverter.bitmapToHighQualityJpeg(
+                                bitmap = photoData.bitmap,
+                                maxDimension = 1920,
+                                jpegQuality = 95,
+                            )
+                            CapturedGlassesPhoto(
+                                geminiJpeg = geminiJpeg,
+                                galleryBytes = galleryJpeg,
+                                galleryMimeType = DetectedImageFormat.JPEG.mimeType,
+                                jpegFallbackBytes = galleryJpeg,
+                            )
+                        }
 
                         is PhotoData.HEIC -> {
                             val rawHeic = VideoFrameConverter.copyBufferBytes(photoData.data)
-                            VideoFrameConverter.imageBytesToHighQualityJpeg(
+                            val geminiJpeg = VideoFrameConverter.imageBytesToHighQualityJpeg(
                                 encodedBytes = rawHeic,
                                 maxDimension = 1920,
                                 jpegQuality = 95,
                             )
+                            val galleryJpeg = VideoFrameConverter.imageBytesToHighQualityJpeg(
+                                encodedBytes = rawHeic,
+                                maxDimension = maxOf(1920, 4096),
+                                jpegQuality = 95,
+                            ) ?: geminiJpeg
+                            if (geminiJpeg == null || geminiJpeg.isEmpty()) {
+                                null
+                            } else {
+                                val detected = GalleryMediaNames.detectImageFormat(rawHeic)
+                                CapturedGlassesPhoto(
+                                    geminiJpeg = geminiJpeg,
+                                    galleryBytes = if (rawHeic.isNotEmpty()) rawHeic else geminiJpeg,
+                                    galleryMimeType = if (detected == DetectedImageFormat.UNKNOWN) {
+                                        DetectedImageFormat.JPEG.mimeType
+                                    } else {
+                                        detected.mimeType
+                                    },
+                                    jpegFallbackBytes = galleryJpeg ?: geminiJpeg,
+                                )
+                            }
                         }
                     }
 
-                    if (jpeg != null && jpeg.isNotEmpty()) {
-                        onGeminiFrameJpeg(jpeg)
-                        val sizeKb = ((jpeg.size + 512) / 1024).coerceAtLeast(1)
+                    if (captured != null && captured.geminiJpeg.isNotEmpty()) {
+                        onGeminiFrameJpeg(captured.geminiJpeg)
+                        val sizeKb = ((captured.geminiJpeg.size + 512) / 1024).coerceAtLeast(1)
                         _snapshot.value = _snapshot.value.copy(lastSentFrameKb = sizeKb)
-                        onResult(Result.success(jpeg))
+                        onResult(Result.success(captured))
                     } else {
                         val msg = "Captured photo could not be decoded to JPEG"
                         _snapshot.value = _snapshot.value.copy(lastError = msg)
@@ -455,6 +507,65 @@ class GlassesSessionManager(
                     _snapshot.value = _snapshot.value.copy(lastError = msg)
                     onResult(Result.failure(IllegalStateException(msg)))
                 }
+        }
+    }
+
+    suspend fun awaitStreaming(timeoutMs: Long): Boolean {
+        if (_snapshot.value.isStreaming) return true
+        return withTimeoutOrNull(timeoutMs) {
+            snapshot.first { it.isStreaming || !it.lastError.isNullOrBlank() }
+            _snapshot.value.isStreaming
+        } ?: _snapshot.value.isStreaming
+    }
+
+    suspend fun awaitStopped(timeoutMs: Long): Boolean {
+        val stopping = stoppingSession ?: session
+        if (stopping != null) {
+            withTimeoutOrNull(timeoutMs) {
+                stopping.state.first { it == DeviceSessionState.STOPPED }
+            }
+        }
+        stoppingSession = null
+        return session == null && camera == null
+    }
+
+    private fun offerLiveRecordingFrame(frame: VideoFrame) {
+        if (!liveRecordingEnabled) return
+        val callback = onLiveRecordingFrame ?: return
+        try {
+            val pts = if (frame.presentationTimeUs > 0L) {
+                frame.presentationTimeUs
+            } else {
+                System.nanoTime() / 1000L
+            }
+            if (frame.isCompressed) {
+                val bytes = VideoFrameConverter.copyBufferBytes(frame.buffer)
+                if (bytes.isNotEmpty()) {
+                    callback(
+                        LiveRecordingFrame.Hevc(
+                            data = bytes,
+                            width = frame.width,
+                            height = frame.height,
+                            presentationTimeUs = pts,
+                            isCodecConfig = frame.isCodecConfig,
+                        ),
+                    )
+                }
+            } else {
+                val i420 = VideoFrameConverter.copyBufferBytes(frame.buffer)
+                if (i420.isNotEmpty()) {
+                    callback(
+                        LiveRecordingFrame.Yuv(
+                            i420 = i420,
+                            width = frame.width,
+                            height = frame.height,
+                            presentationTimeUs = pts,
+                        ),
+                    )
+                }
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "Live recording frame copy failed: ${t.message}")
         }
     }
 

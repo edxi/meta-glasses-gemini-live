@@ -43,6 +43,14 @@ class VoiceCommandMatcherTest {
             VoiceTriggerAction.STOP_LIVE_CAPTURE,
             VoiceCommandMatcher.match(listOf("Okay stop live capture")),
         )
+        assertEquals(
+            VoiceTriggerAction.START_VIDEO_RECORDING,
+            VoiceCommandMatcher.match(listOf("Please start recording now")),
+        )
+        assertEquals(
+            VoiceTriggerAction.STOP_VIDEO_RECORDING,
+            VoiceCommandMatcher.match(listOf("Stop recording")),
+        )
     }
 
     @Test
