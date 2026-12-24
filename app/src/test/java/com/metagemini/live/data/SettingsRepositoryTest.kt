@@ -1,5 +1,6 @@
 package com.metagemini.live.data
 
+import com.metagemini.live.gallery.RecordingAudioMode
 import com.metagemini.live.gemini.GeminiLiveConfig
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -50,5 +51,16 @@ class SettingsRepositoryTest {
         val loaded = repo.loadConfig()
         assertEquals("ftp://bridge.example", loaded.hermesBridgeUrl)
         assertFalse(loaded.isHermesBridgeEnabled)
+    }
+
+    @Test
+    fun `recording audio mode defaults to full conversation and round-trips`() {
+        val prefs = InMemorySharedPreferences()
+        val repo = SettingsRepository(prefs, defaultApiKey = "")
+        assertEquals(RecordingAudioMode.MIC_AND_AI, repo.loadRecordingAudioMode())
+        repo.saveRecordingAudioMode(RecordingAudioMode.MIC_ONLY)
+        assertEquals(RecordingAudioMode.MIC_ONLY, repo.loadRecordingAudioMode())
+        repo.saveRecordingAudioMode(RecordingAudioMode.OFF)
+        assertEquals(RecordingAudioMode.OFF, SettingsRepository(prefs, defaultApiKey = "").loadRecordingAudioMode())
     }
 }

@@ -21,14 +21,47 @@ class RecordingH264Encoder(
     private var colorFormat = MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar
     private var formatAnnounced = false
     private var lastPresentationTimeUs = 0L
+    private var scaleBuffer: ByteArray? = null
+    private var lastScaledFromWidth = 0
+    private var lastScaledFromHeight = 0
+
+    val trackWidth: Int
+        get() = width
+    val trackHeight: Int
+        get() = height
 
     @Synchronized
     fun encodeI420(i420: ByteArray, frameWidth: Int, frameHeight: Int, presentationTimeUs: Long): Boolean {
         if (frameWidth <= 0 || frameHeight <= 0) return false
-        if (codec == null || width != frameWidth || height != frameHeight) {
+        if (codec == null) {
             if (!start(frameWidth, frameHeight)) return false
         }
         val mediaCodec = codec ?: return false
+        val encodeBytes: ByteArray
+        val encodeW: Int
+        val encodeH: Int
+        if (frameWidth != width || frameHeight != height) {
+            val needed = I420Scaler.requiredSize(width, height)
+            val scaled = scaleBuffer?.takeIf { it.size >= needed } ?: ByteArray(needed).also { scaleBuffer = it }
+            try {
+                I420Scaler.scaleI420(i420, frameWidth, frameHeight, scaled, width, height)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed to scale ${frameWidth}x$frameHeight -> ${width}x$height: ${t.message}")
+                return false
+            }
+            encodeBytes = scaled
+            encodeW = width
+            encodeH = height
+            if (frameWidth != lastScaledFromWidth || frameHeight != lastScaledFromHeight) {
+                lastScaledFromWidth = frameWidth
+                lastScaledFromHeight = frameHeight
+                Log.i(TAG, "Scaled recording frame ${frameWidth}x$frameHeight to locked ${width}x$height")
+            }
+        } else {
+            encodeBytes = i420
+            encodeW = frameWidth
+            encodeH = frameHeight
+        }
         return try {
             drain(mediaCodec, endOfStream = false, deadlineNs = 0L)
             var queued = false
@@ -38,9 +71,9 @@ class RecordingH264Encoder(
                     queued = queueInputFrame(
                         mediaCodec,
                         inputIndex,
-                        i420,
-                        frameWidth,
-                        frameHeight,
+                        encodeBytes,
+                        encodeW,
+                        encodeH,
                         presentationTimeUs,
                     )
                     if (queued) {
@@ -96,6 +129,11 @@ class RecordingH264Encoder(
         val mediaCodec = codec
         codec = null
         formatAnnounced = false
+        width = 0
+        height = 0
+        scaleBuffer = null
+        lastScaledFromWidth = 0
+        lastScaledFromHeight = 0
         if (mediaCodec != null) {
             runCatching { mediaCodec.stop() }
             runCatching { mediaCodec.release() }
@@ -141,6 +179,7 @@ class RecordingH264Encoder(
     }
 
     private fun start(frameWidth: Int, frameHeight: Int): Boolean {
+        if (codec != null) return true
         stop()
         return try {
             val mediaCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)

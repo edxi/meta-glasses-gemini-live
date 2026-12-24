@@ -26,6 +26,7 @@ import com.metagemini.live.hermes.HermesSessionGate
 import com.metagemini.live.gallery.GalleryMediaStore
 import com.metagemini.live.gallery.GalleryPhotoSaver
 import com.metagemini.live.gallery.GalleryVideoRecorder
+import com.metagemini.live.gallery.RecordingAudioMode
 import com.metagemini.live.gallery.RecordingFinalizeReason
 import com.metagemini.live.glasses.CapturedGlassesPhoto
 import com.metagemini.live.glasses.CompressedHevcFrame
@@ -79,6 +80,7 @@ data class LiveUiState(
     val isCameraReleased: Boolean = false,
     val isVideoRecording: Boolean = false,
     val recordingElapsedMs: Long = 0L,
+    val recordingAudioMode: RecordingAudioMode = RecordingAudioMode.DEFAULT,
     val videoQuality: VideoQuality = VideoQuality.HIGH,
     val glassesStreamFps: Int = SettingsRepository.DEFAULT_GLASSES_STREAM_FPS,
     val meetingPreviewActive: Boolean = false,
@@ -134,6 +136,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             config = settingsRepository.loadConfig(),
             videoQuality = settingsRepository.loadGlassesVideoQuality(),
             glassesStreamFps = settingsRepository.loadGlassesStreamFps(),
+            recordingAudioMode = settingsRepository.loadRecordingAudioMode(),
             meetingVideoQuality = settingsRepository.loadMeetingVideoQuality(),
             meetingStreamFps = settingsRepository.loadMeetingStreamFps(),
             usbStream = UsbStreamSnapshot(port = settingsRepository.loadUsbStreamPort()),
@@ -174,6 +177,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             },
         )
         galleryVideoRecorder = GalleryVideoRecorder(galleryMediaStore)
+        galleryVideoRecorder.setAudioMode(settingsRepository.loadRecordingAudioMode())
+        voiceEngine.onRecordingMicPcm16k = { pcm -> galleryVideoRecorder.offerMicPcm16k(pcm) }
+        voiceEngine.onRecordingAiPcm24k = { pcm -> galleryVideoRecorder.offerAiPcm24k(pcm) }
         glassesManager.onLiveRecordingFrame = { frame ->
             galleryVideoRecorder.offerFrame(frame)
         }
@@ -608,6 +614,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(config = settingsRepository.loadConfig(), bannerMessage = "Settings saved")
         }
         return true
+    }
+
+    fun setRecordingAudioMode(mode: RecordingAudioMode) {
+        settingsRepository.saveRecordingAudioMode(mode)
+        galleryVideoRecorder.setAudioMode(mode)
+        _uiState.update { it.copy(recordingAudioMode = mode) }
     }
 
     fun setGlassesStreamSettings(quality: VideoQuality, streamFps: Int) {
@@ -1165,6 +1177,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun startVideoRecordingInternal(): com.metagemini.live.gallery.RecordingCommandResult {
+        galleryVideoRecorder.setAudioMode(_uiState.value.recordingAudioMode)
         val result = cameraController.startRecording()
         glassesManager.liveRecordingEnabled = galleryVideoRecorder.isRecording
         _uiState.update {

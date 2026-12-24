@@ -33,6 +33,12 @@ import kotlin.math.sqrt
 class VoiceAudioEngine(
     private val onMicPcm16kChunk: (ByteArray) -> Unit,
 ) {
+    @Volatile
+    var onRecordingMicPcm16k: ((ByteArray) -> Unit)? = null
+
+    @Volatile
+    var onRecordingAiPcm24k: ((ByteArray) -> Unit)? = null
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val _isRunning = MutableStateFlow(false)
@@ -137,12 +143,13 @@ class VoiceAudioEngine(
                 while (isActive && _isRunning.value) {
                     val bytesRead = record.read(buffer, 0, buffer.size, AudioRecord.READ_BLOCKING)
                     if (bytesRead > 0) {
+                        val captured = buffer.copyOf(bytesRead)
+                        onRecordingMicPcm16k?.invoke(captured)
                         if (mutedFlag.get()) {
                             _micLevel.value = 0f
                         } else {
-                            val chunk = buffer.copyOf(bytesRead)
-                            _micLevel.value = computeNormalizedRms(chunk)
-                            onMicPcm16kChunk(chunk)
+                            _micLevel.value = computeNormalizedRms(captured)
+                            onMicPcm16kChunk(captured)
                         }
                     } else if (bytesRead < 0) {
                         Log.w(TAG, "AudioRecord.read returned error code: $bytesRead")
@@ -163,6 +170,7 @@ class VoiceAudioEngine(
                             AudioTrack.WRITE_BLOCKING,
                         )
                         if (written <= 0) break
+                        onRecordingAiPcm24k?.invoke(pcmBytes.copyOfRange(offset, offset + written))
                         offset += written
                     }
                     if (channel.isEmpty) {

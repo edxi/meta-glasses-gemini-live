@@ -43,6 +43,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.meta.wearable.dat.camera.types.VideoQuality
 import com.meta.wearable.dat.core.types.RegistrationState
+import com.metagemini.live.gallery.RecordingAudioMode
 import com.metagemini.live.gemini.GeminiLiveConfig
 import com.metagemini.live.hermes.HermesBridgeUrls
 
@@ -52,7 +53,8 @@ fun GeminiSettingsSheet(
     config: GeminiLiveConfig,
     videoQuality: VideoQuality,
     glassesStreamFps: Int,
-    onSave: (GeminiLiveConfig, VideoQuality, Int) -> Unit,
+    recordingAudioMode: RecordingAudioMode,
+    onSave: (GeminiLiveConfig, VideoQuality, Int, RecordingAudioMode) -> Unit,
     onDismiss: () -> Unit,
 ) {
     var apiKey by remember(config) { mutableStateOf(config.apiKey) }
@@ -70,6 +72,7 @@ fun GeminiSettingsSheet(
     var showHermesToken by remember { mutableStateOf(false) }
     var selectedQuality by remember(videoQuality) { mutableStateOf(videoQuality) }
     var selectedGlassesFps by remember(glassesStreamFps) { mutableStateOf(glassesStreamFps) }
+    var selectedAudioMode by remember(recordingAudioMode) { mutableStateOf(recordingAudioMode) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -185,6 +188,25 @@ fun GeminiSettingsSheet(
                         selected = selectedQuality == quality,
                         onClick = { selectedQuality = quality },
                         label = { Text(label, fontSize = 12.sp) },
+                    )
+                }
+            }
+
+            Text(
+                "Gallery Recording Audio",
+                color = Color(0xFFD1D5DB),
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 13.sp,
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                RecordingAudioMode.entries.forEach { mode ->
+                    FilterChip(
+                        selected = selectedAudioMode == mode,
+                        onClick = { selectedAudioMode = mode },
+                        label = { Text(mode.label, fontSize = 12.sp) },
                     )
                 }
             }
@@ -355,6 +377,7 @@ fun GeminiSettingsSheet(
                                 ),
                                 selectedQuality,
                                 selectedGlassesFps,
+                                selectedAudioMode,
                             )
                             onDismiss()
                         }

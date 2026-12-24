@@ -200,8 +200,10 @@ class MainActivity : ComponentActivity() {
                         config = uiState.config,
                         videoQuality = uiState.videoQuality,
                         glassesStreamFps = uiState.glassesStreamFps,
-                        onSave = { newConfig, quality, streamFps ->
+                        recordingAudioMode = uiState.recordingAudioMode,
+                        onSave = { newConfig, quality, streamFps, audioMode ->
                             viewModel.setGlassesStreamSettings(quality, streamFps)
+                            viewModel.setRecordingAudioMode(audioMode)
                             viewModel.updateConfig(newConfig)
                         },
                         onDismiss = { showSettingsSheet = false },
