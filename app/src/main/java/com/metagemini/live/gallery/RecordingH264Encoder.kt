@@ -20,6 +20,7 @@ class RecordingH264Encoder(
     private var height = 0
     private var colorFormat = MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar
     private var formatAnnounced = false
+    private var lastPresentationTimeUs = 0L
 
     @Synchronized
     fun encodeI420(i420: ByteArray, frameWidth: Int, frameHeight: Int, presentationTimeUs: Long) {
@@ -28,16 +29,15 @@ class RecordingH264Encoder(
             if (!start(frameWidth, frameHeight)) return
         }
         val mediaCodec = codec ?: return
-        val nv12 = i420ToNv12(i420, frameWidth, frameHeight) ?: return
         try {
             val inputIndex = mediaCodec.dequeueInputBuffer(10_000)
             if (inputIndex >= 0) {
-                val input = mediaCodec.getInputBuffer(inputIndex) ?: return
-                input.clear()
-                input.put(nv12)
-                mediaCodec.queueInputBuffer(inputIndex, 0, nv12.size, presentationTimeUs, 0)
+                val queued = queueInputFrame(mediaCodec, inputIndex, i420, frameWidth, frameHeight, presentationTimeUs)
+                if (queued) {
+                    lastPresentationTimeUs = presentationTimeUs
+                }
             }
-            drain(mediaCodec, endOfStream = false)
+            drain(mediaCodec, endOfStream = false, deadlineNs = 0L)
         } catch (t: Throwable) {
             Log.w(TAG, "H.264 record encode failed: ${t.message}")
         }
@@ -46,18 +46,26 @@ class RecordingH264Encoder(
     @Synchronized
     fun finish() {
         val mediaCodec = codec ?: return
+        val deadlineNs = System.nanoTime() + EOS_TIMEOUT_NS
         try {
-            val inputIndex = mediaCodec.dequeueInputBuffer(50_000)
-            if (inputIndex >= 0) {
-                mediaCodec.queueInputBuffer(
-                    inputIndex,
-                    0,
-                    0,
-                    0,
-                    MediaCodec.BUFFER_FLAG_END_OF_STREAM,
-                )
+            var signaled = false
+            while (!signaled && System.nanoTime() < deadlineNs) {
+                val inputIndex = mediaCodec.dequeueInputBuffer(10_000)
+                if (inputIndex >= 0) {
+                    mediaCodec.queueInputBuffer(
+                        inputIndex,
+                        0,
+                        0,
+                        lastPresentationTimeUs,
+                        MediaCodec.BUFFER_FLAG_END_OF_STREAM,
+                    )
+                    signaled = true
+                }
             }
-            drain(mediaCodec, endOfStream = true)
+            if (!signaled) {
+                Log.w(TAG, "Timed out waiting for encoder input buffer while signaling EOS")
+            }
+            drain(mediaCodec, endOfStream = true, deadlineNs = deadlineNs)
         } catch (t: Throwable) {
             Log.w(TAG, "H.264 record finish failed: ${t.message}")
         } finally {
@@ -74,6 +82,44 @@ class RecordingH264Encoder(
             runCatching { mediaCodec.stop() }
             runCatching { mediaCodec.release() }
         }
+    }
+
+    private fun queueInputFrame(
+        mediaCodec: MediaCodec,
+        inputIndex: Int,
+        i420: ByteArray,
+        frameWidth: Int,
+        frameHeight: Int,
+        presentationTimeUs: Long,
+    ): Boolean {
+        if (colorFormat == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible) {
+            val image = mediaCodec.getInputImage(inputIndex) ?: return false
+            val planes = image.planes
+            if (planes.size < 3) return false
+            Yuv420PlaneCopy.copyI420ToPlanes(
+                i420 = i420,
+                width = frameWidth,
+                height = frameHeight,
+                yPlane = planes[0].buffer,
+                yRowStride = planes[0].rowStride,
+                yPixelStride = planes[0].pixelStride,
+                uPlane = planes[1].buffer,
+                uRowStride = planes[1].rowStride,
+                uPixelStride = planes[1].pixelStride,
+                vPlane = planes[2].buffer,
+                vRowStride = planes[2].rowStride,
+                vPixelStride = planes[2].pixelStride,
+            )
+            mediaCodec.queueInputBuffer(inputIndex, 0, i420.size, presentationTimeUs, 0)
+            return true
+        }
+
+        val packed = packForColorFormat(i420, frameWidth, frameHeight) ?: return false
+        val input = mediaCodec.getInputBuffer(inputIndex) ?: return false
+        input.clear()
+        input.put(packed)
+        mediaCodec.queueInputBuffer(inputIndex, 0, packed.size, presentationTimeUs, 0)
+        return true
     }
 
     private fun start(frameWidth: Int, frameHeight: Int): Boolean {
@@ -103,13 +149,19 @@ class RecordingH264Encoder(
         }
     }
 
-    private fun drain(mediaCodec: MediaCodec, endOfStream: Boolean) {
+    private fun drain(mediaCodec: MediaCodec, endOfStream: Boolean, deadlineNs: Long) {
         val info = MediaCodec.BufferInfo()
-        val timeoutUs = if (endOfStream) 50_000L else 0L
+        val timeoutUs = if (endOfStream) 10_000L else 0L
         while (true) {
+            if (endOfStream && deadlineNs > 0L && System.nanoTime() >= deadlineNs) {
+                Log.w(TAG, "Encoder EOS drain timed out")
+                return
+            }
             val index = mediaCodec.dequeueOutputBuffer(info, timeoutUs)
             when {
-                index == MediaCodec.INFO_TRY_AGAIN_LATER -> return
+                index == MediaCodec.INFO_TRY_AGAIN_LATER -> {
+                    if (!endOfStream) return
+                }
                 index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                     if (!formatAnnounced) {
                         formatAnnounced = true
@@ -128,7 +180,9 @@ class RecordingH264Encoder(
                         return
                     }
                 }
-                else -> return
+                else -> {
+                    if (!endOfStream) return
+                }
             }
         }
     }
@@ -141,10 +195,10 @@ class RecordingH264Encoder(
             MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible,
         )
         return preferred.firstOrNull { candidate -> caps.colorFormats.contains(candidate) }
-            ?: MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar
+            ?: MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
     }
 
-    private fun i420ToNv12(i420: ByteArray, frameWidth: Int, frameHeight: Int): ByteArray? {
+    private fun packForColorFormat(i420: ByteArray, frameWidth: Int, frameHeight: Int): ByteArray? {
         val required = frameWidth * frameHeight * 3 / 2
         if (i420.size < required) return null
         if (colorFormat == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar) {
@@ -169,5 +223,6 @@ class RecordingH264Encoder(
 
     companion object {
         private const val TAG = "RecordingH264Encoder"
+        private const val EOS_TIMEOUT_NS = 2_000_000_000L
     }
 }

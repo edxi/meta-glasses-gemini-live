@@ -8,7 +8,13 @@ import android.util.Log
 import com.metagemini.live.glasses.HevcNalParser
 import com.metagemini.live.glasses.HevcParameterSetCollector
 import com.metagemini.live.glasses.LiveRecordingFrame
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.nio.ByteBuffer
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Records the live glasses camera stream to an MP4 in Movies/MetaGlasses.
@@ -23,6 +29,12 @@ class GalleryVideoRecorder(
 
     private val lock = Any()
     private val hevcCsd = HevcParameterSetCollector()
+    private val ptsNormalizer = RecordingPtsNormalizer()
+    private val frameQueue = ArrayBlockingQueue<LiveRecordingFrame>(FRAME_QUEUE_CAPACITY)
+    private val workerRunning = AtomicBoolean(false)
+    private val worker = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "GalleryVideoRecorder").apply { isDaemon = true }
+    }
 
     private var pendingItem: PendingGalleryItem? = null
     private var parcelFd: ParcelFileDescriptor? = null
@@ -31,7 +43,6 @@ class GalleryVideoRecorder(
     private var trackIndex = -1
     private var muxerStarted = false
     private var wroteSample = false
-    private var firstPtsUs = -1L
     private var usingHevc = false
     private var hevcSawKeyframe = false
 
@@ -41,66 +52,86 @@ class GalleryVideoRecorder(
     val elapsedMs: Long
         get() = stateMachine.elapsedMs()
 
-    override fun start(cameraAvailable: Boolean, liveSessionActive: Boolean): RecordingCommandResult {
-        synchronized(lock) {
-            val decision = stateMachine.start(cameraAvailable, liveSessionActive)
-            if (!decision.ok || decision.alreadyInState) {
-                return decision
-            }
-            return try {
-                openPendingOutput(decision.displayName ?: GalleryMediaNames.videoFileName(System.currentTimeMillis()))
-                decision.copy(message = "Video recording started. Saving a video-only MP4 to Gallery.")
-            } catch (t: Throwable) {
-                Log.e(TAG, "Failed to start Gallery recording", t)
-                abortLocked()
-                stateMachine.markIdle()
-                RecordingCommandResult(
-                    ok = false,
-                    status = stateMachine.status,
-                    message = "Unable to start video recording: ${t.message ?: t.javaClass.simpleName}",
-                )
+    override suspend fun start(cameraAvailable: Boolean, liveSessionActive: Boolean): RecordingCommandResult {
+        return withContext(Dispatchers.IO) {
+            synchronized(lock) {
+                val decision = stateMachine.start(cameraAvailable, liveSessionActive)
+                if (!decision.ok || decision.alreadyInState) {
+                    return@withContext decision
+                }
+                try {
+                    openPendingOutput(decision.displayName ?: GalleryMediaNames.videoFileName(System.currentTimeMillis()))
+                    startWorkerLocked()
+                    decision.copy(message = "Video recording started. Saving a video-only MP4 to Gallery.")
+                } catch (t: Throwable) {
+                    Log.e(TAG, "Failed to start Gallery recording", t)
+                    abortLocked()
+                    stateMachine.markIdle()
+                    RecordingCommandResult(
+                        ok = false,
+                        status = stateMachine.status,
+                        message = "Unable to start video recording: ${t.message ?: t.javaClass.simpleName}",
+                    )
+                }
             }
         }
     }
 
     fun offerFrame(frame: LiveRecordingFrame) {
-        synchronized(lock) {
-            if (!stateMachine.isRecording) return
-            try {
-                when (frame) {
-                    is LiveRecordingFrame.Yuv -> offerYuv(frame)
-                    is LiveRecordingFrame.Hevc -> offerHevc(frame)
-                }
-            } catch (t: Throwable) {
-                Log.w(TAG, "Dropping recording frame: ${t.message}")
-            }
+        if (!stateMachine.isRecording) return
+        if (!frameQueue.offer(frame)) {
+            frameQueue.poll()
+            frameQueue.offer(frame)
         }
     }
 
-    override fun stop(reason: RecordingFinalizeReason): RecordingCommandResult {
-        synchronized(lock) {
-            val begin = stateMachine.beginStop(reason)
-            if (begin.alreadyInState && stateMachine.status == VideoRecordingStatus.IDLE) {
-                return begin
-            }
-            if (begin.alreadyInState && stateMachine.status == VideoRecordingStatus.FINALIZING) {
-                return begin
-            }
-            val durationMs = begin.durationMs
-            val displayName = begin.displayName
-            return try {
-                encoder?.finish()
-                encoder = null
-                val published = wroteSample && muxerStarted
-                if (published) {
-                    runCatching { muxer?.stop() }
-                    pendingItem?.publish()
-                } else {
-                    pendingItem?.abort()
+    override suspend fun stop(reason: RecordingFinalizeReason): RecordingCommandResult {
+        return withContext(Dispatchers.IO) {
+            synchronized(lock) {
+                stopWorkerLocked()
+                drainQueuedFramesLocked()
+                val begin = stateMachine.beginStop(reason)
+                if (begin.alreadyInState && stateMachine.status == VideoRecordingStatus.IDLE) {
+                    return@withContext begin
                 }
-                releaseMuxerLocked()
-                stateMachine.markIdle()
-                if (published) {
+                if (begin.alreadyInState && stateMachine.status == VideoRecordingStatus.FINALIZING) {
+                    return@withContext begin
+                }
+                val durationMs = begin.durationMs
+                val displayName = begin.displayName
+                try {
+                    encoder?.finish()
+                    encoder = null
+                    if (!RecordingFinalizePolicy.shouldStopMuxer(muxerStarted, wroteSample)) {
+                        pendingItem?.abort()
+                        releaseMuxerLocked()
+                        stateMachine.markIdle()
+                        return@withContext RecordingCommandResult(
+                            ok = reason != RecordingFinalizeReason.USER_STOP,
+                            status = VideoRecordingStatus.IDLE,
+                            message = "Recording stopped before any video frames were written; Gallery entry discarded.",
+                            durationMs = durationMs,
+                            displayName = displayName,
+                        )
+                    }
+                    try {
+                        muxer?.stop()
+                    } catch (t: Throwable) {
+                        Log.e(TAG, "muxer.stop() failed; aborting pending Gallery video", t)
+                        pendingItem?.abort()
+                        releaseMuxerLocked()
+                        stateMachine.markIdle()
+                        return@withContext RecordingCommandResult(
+                            ok = false,
+                            status = VideoRecordingStatus.IDLE,
+                            message = "Failed to finalize video recording: ${t.message ?: t.javaClass.simpleName}",
+                            durationMs = durationMs,
+                            displayName = displayName,
+                        )
+                    }
+                    pendingItem?.publish()
+                    releaseMuxerLocked()
+                    stateMachine.markIdle()
                     RecordingCommandResult(
                         ok = true,
                         status = VideoRecordingStatus.IDLE,
@@ -108,52 +139,100 @@ class GalleryVideoRecorder(
                         durationMs = durationMs,
                         displayName = displayName,
                     )
-                } else {
+                } catch (t: Throwable) {
+                    Log.e(TAG, "Failed to finalize Gallery recording", t)
+                    abortLocked()
+                    stateMachine.markIdle()
                     RecordingCommandResult(
-                        ok = reason != RecordingFinalizeReason.USER_STOP,
+                        ok = false,
                         status = VideoRecordingStatus.IDLE,
-                        message = "Recording stopped before any video frames were written; Gallery entry discarded.",
+                        message = "Failed to finalize video recording: ${t.message ?: t.javaClass.simpleName}",
                         durationMs = durationMs,
                         displayName = displayName,
                     )
                 }
-            } catch (t: Throwable) {
-                Log.e(TAG, "Failed to finalize Gallery recording", t)
-                abortLocked()
-                stateMachine.markIdle()
-                RecordingCommandResult(
-                    ok = false,
-                    status = VideoRecordingStatus.IDLE,
-                    message = "Failed to finalize video recording: ${t.message ?: t.javaClass.simpleName}",
-                    durationMs = durationMs,
-                    displayName = displayName,
-                )
             }
         }
     }
 
-    fun release() {
+    suspend fun release() {
         stop(RecordingFinalizeReason.STOP_LIVE_SESSION)
+        worker.shutdownNow()
     }
 
-    private fun openPendingOutput(displayName: String) {
-        val item = mediaStore.createPending(
-            kind = GalleryMediaKind.VIDEO,
-            displayName = displayName,
-            mimeType = GalleryMediaNames.VIDEO_MIME_TYPE,
-            relativePath = GalleryMediaNames.VIDEO_RELATIVE_PATH,
-        )
-        pendingItem = item
-        val pfd = mediaStore.openWriteDescriptor(item)
-        parcelFd = pfd
-        muxer = MediaMuxer(pfd.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-        trackIndex = -1
-        muxerStarted = false
-        wroteSample = false
-        firstPtsUs = -1L
-        usingHevc = false
-        hevcSawKeyframe = false
-        hevcCsd.reset()
+    private fun startWorkerLocked() {
+        if (!workerRunning.compareAndSet(false, true)) return
+        worker.execute {
+            while (workerRunning.get()) {
+                val frame = try {
+                    frameQueue.poll(50, TimeUnit.MILLISECONDS)
+                } catch (_: InterruptedException) {
+                    break
+                } ?: continue
+                synchronized(lock) {
+                    if (!stateMachine.isRecording) return@synchronized
+                    try {
+                        when (frame) {
+                            is LiveRecordingFrame.Yuv -> offerYuv(frame)
+                            is LiveRecordingFrame.Hevc -> offerHevc(frame)
+                        }
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "Dropping recording frame: ${t.message}")
+                    }
+                }
+            }
+        }
+    }
+
+    private fun stopWorkerLocked() {
+        workerRunning.set(false)
+    }
+
+    private fun drainQueuedFramesLocked() {
+        while (true) {
+            val frame = frameQueue.poll() ?: break
+            try {
+                when (frame) {
+                    is LiveRecordingFrame.Yuv -> offerYuv(frame)
+                    is LiveRecordingFrame.Hevc -> offerHevc(frame)
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "Dropping queued recording frame: ${t.message}")
+            }
+        }
+    }
+
+    private fun openPendingOutput(baseDisplayName: String) {
+        var lastError: Throwable? = null
+        repeat(MAX_NAME_ATTEMPTS) { attempt ->
+            val displayName = GalleryMediaNames.uniqueDisplayName(baseDisplayName, attempt)
+            try {
+                val item = mediaStore.createPending(
+                    kind = GalleryMediaKind.VIDEO,
+                    displayName = displayName,
+                    mimeType = GalleryMediaNames.VIDEO_MIME_TYPE,
+                    relativePath = GalleryMediaNames.VIDEO_RELATIVE_PATH,
+                )
+                pendingItem = item
+                val pfd = mediaStore.openWriteDescriptor(item)
+                parcelFd = pfd
+                muxer = MediaMuxer(pfd.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+                trackIndex = -1
+                muxerStarted = false
+                wroteSample = false
+                usingHevc = false
+                hevcSawKeyframe = false
+                hevcCsd.reset()
+                ptsNormalizer.reset()
+                frameQueue.clear()
+                return
+            } catch (t: Throwable) {
+                lastError = t
+                runCatching { pendingItem?.abort() }
+                pendingItem = null
+            }
+        }
+        throw lastError ?: IllegalStateException("Unable to create Gallery video entry")
     }
 
     private fun offerYuv(frame: LiveRecordingFrame.Yuv) {
@@ -162,7 +241,7 @@ class GalleryVideoRecorder(
             onFormat = { format -> startMuxerWithFormat(format) },
             onSample = { buffer, info -> writeSample(buffer, info) },
         ).also { encoder = it }
-        encoder.encodeI420(frame.i420, frame.width, frame.height, normalizePts(frame.presentationTimeUs))
+        encoder.encodeI420(frame.i420, frame.width, frame.height, ptsNormalizer.normalize(frame.presentationTimeUs))
     }
 
     private fun offerHevc(frame: LiveRecordingFrame.Hevc) {
@@ -184,7 +263,7 @@ class GalleryVideoRecorder(
             if (!HevcNalParser.containsIrap(annexB)) return
             hevcSawKeyframe = true
         }
-        val sample = AnnexBSampleConverter.toLengthPrefixed(
+        val sample = AnnexBSampleConverter.toMuxerAnnexBSample(
             annexB = annexB,
             dropParameterSets = true,
             isHevc = true,
@@ -193,7 +272,7 @@ class GalleryVideoRecorder(
         val info = MediaCodec.BufferInfo()
         info.offset = 0
         info.size = sample.size
-        info.presentationTimeUs = normalizePts(frame.presentationTimeUs)
+        info.presentationTimeUs = ptsNormalizer.normalize(frame.presentationTimeUs)
         info.flags = if (HevcNalParser.containsIrap(annexB)) {
             MediaCodec.BUFFER_FLAG_KEY_FRAME
         } else {
@@ -218,15 +297,9 @@ class GalleryVideoRecorder(
         wroteSample = true
     }
 
-    private fun normalizePts(presentationTimeUs: Long): Long {
-        val pts = if (presentationTimeUs > 0L) presentationTimeUs else System.nanoTime() / 1000L
-        if (firstPtsUs < 0L) {
-            firstPtsUs = pts
-        }
-        return (pts - firstPtsUs).coerceAtLeast(0L)
-    }
-
     private fun abortLocked() {
+        stopWorkerLocked()
+        frameQueue.clear()
         runCatching { encoder?.stop() }
         encoder = null
         runCatching { pendingItem?.abort() }
@@ -243,9 +316,13 @@ class GalleryVideoRecorder(
         muxerStarted = false
         wroteSample = false
         hevcCsd.reset()
+        ptsNormalizer.reset()
+        frameQueue.clear()
     }
 
     companion object {
         private const val TAG = "GalleryVideoRecorder"
+        private const val FRAME_QUEUE_CAPACITY = 3
+        private const val MAX_NAME_ATTEMPTS = 5
     }
 }

@@ -3,6 +3,7 @@ package com.metagemini.live.glasses
 import com.metagemini.live.gallery.GalleryMediaNames
 import com.metagemini.live.gallery.RecordingCommandResult
 import com.metagemini.live.gallery.RecordingFinalizeReason
+import com.metagemini.live.gallery.VideoRecordingStatus
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -17,8 +18,8 @@ interface GlassesCameraPort {
 
 interface VideoRecordingPort {
     val isRecording: Boolean
-    fun start(cameraAvailable: Boolean, liveSessionActive: Boolean): RecordingCommandResult
-    fun stop(reason: RecordingFinalizeReason): RecordingCommandResult
+    suspend fun start(cameraAvailable: Boolean, liveSessionActive: Boolean): RecordingCommandResult
+    suspend fun stop(reason: RecordingFinalizeReason): RecordingCommandResult
 }
 
 data class CameraStreamingResult(
@@ -48,8 +49,12 @@ class LiveCameraStreamingController(
     var cameraReleasedForNativeCapture: Boolean = false
         private set
 
+    @Volatile
+    var cameraTransitionInFlight: Boolean = false
+        private set
+
     val cameraAvailable: Boolean
-        get() = camera.isStreaming && !cameraReleasedForNativeCapture
+        get() = camera.isStreaming && !cameraReleasedForNativeCapture && !cameraTransitionInFlight
 
     suspend fun setVideoStreaming(enabled: Boolean): CameraStreamingResult = mutex.withLock {
         if (!isLiveSessionActive()) {
@@ -61,31 +66,64 @@ class LiveCameraStreamingController(
             )
         }
         val gen = generation
-        return if (enabled) resumeLocked(gen) else pauseLocked(gen)
+        cameraTransitionInFlight = true
+        try {
+            return if (enabled) resumeLocked(gen) else pauseLocked(gen)
+        } finally {
+            cameraTransitionInFlight = false
+        }
     }
 
-    fun startRecording(): RecordingCommandResult {
+    suspend fun startRecording(): RecordingCommandResult = mutex.withLock {
         if (!isLiveSessionActive()) {
             return recording.start(cameraAvailable = false, liveSessionActive = false)
         }
-        return recording.start(
-            cameraAvailable = cameraAvailable,
+        if (cameraTransitionInFlight) {
+            return RecordingCommandResult(
+                ok = false,
+                status = VideoRecordingStatus.IDLE,
+                message = "Camera pause/resume is still in progress. Wait for the glasses camera to settle before recording.",
+            )
+        }
+        if (!cameraAvailable) {
+            return RecordingCommandResult(
+                ok = false,
+                status = VideoRecordingStatus.IDLE,
+                message = GalleryMediaNames.cameraPausedMessage(),
+            )
+        }
+        recording.start(
+            cameraAvailable = true,
             liveSessionActive = true,
         )
     }
 
-    fun stopRecording(): RecordingCommandResult {
-        return recording.stop(RecordingFinalizeReason.USER_STOP)
+    suspend fun stopRecording(): RecordingCommandResult = mutex.withLock {
+        recording.stop(RecordingFinalizeReason.USER_STOP)
+    }
+
+    suspend fun finalizeRecording(reason: RecordingFinalizeReason): RecordingCommandResult = mutex.withLock {
+        recording.stop(reason)
     }
 
     suspend fun onStopLiveSession() = mutex.withLock {
         generation += 1
-        recording.stop(RecordingFinalizeReason.STOP_LIVE_SESSION)
-        cameraReleasedForNativeCapture = false
-        if (camera.isSessionHeld || camera.isStreaming) {
-            camera.stopStreaming()
-            camera.awaitStopped(STOP_TIMEOUT_MS)
+        cameraTransitionInFlight = true
+        try {
+            recording.stop(RecordingFinalizeReason.STOP_LIVE_SESSION)
+            cameraReleasedForNativeCapture = false
+            if (camera.isSessionHeld || camera.isStreaming) {
+                camera.stopStreaming()
+                camera.awaitStopped(STOP_TIMEOUT_MS)
+            }
+        } finally {
+            cameraTransitionInFlight = false
         }
+    }
+
+    suspend fun onUnexpectedCameraLoss(): RecordingCommandResult = mutex.withLock {
+        cameraReleasedForNativeCapture = true
+        recording.stop(RecordingFinalizeReason.ERROR)
     }
 
     fun captureBlockedReason(): String? {
@@ -104,12 +142,22 @@ class LiveCameraStreamingController(
             return abortedResult()
         }
         cameraReleasedForNativeCapture = true
-        if (camera.isSessionHeld || camera.isStreaming) {
+        val stopped = if (camera.isSessionHeld || camera.isStreaming) {
             camera.stopStreaming()
             camera.awaitStopped(STOP_TIMEOUT_MS)
+        } else {
+            true
         }
         if (gen != generation) {
             return abortedResult()
+        }
+        if (!stopped) {
+            return CameraStreamingResult(
+                ok = false,
+                enabled = false,
+                cameraHeld = camera.isSessionHeld,
+                message = "Camera release timed out; the glasses camera may still be held. Retry pause or end the live session.",
+            )
         }
         return CameraStreamingResult(
             ok = true,
@@ -140,7 +188,16 @@ class LiveCameraStreamingController(
         cameraReleasedForNativeCapture = false
         if (camera.isSessionHeld && !camera.isStreaming) {
             camera.stopStreaming()
-            camera.awaitStopped(STOP_TIMEOUT_MS)
+            val stopped = camera.awaitStopped(STOP_TIMEOUT_MS)
+            if (!stopped) {
+                cameraReleasedForNativeCapture = true
+                return CameraStreamingResult(
+                    ok = false,
+                    enabled = false,
+                    cameraHeld = camera.isSessionHeld,
+                    message = "Camera release timed out before resume; the glasses camera may still be held.",
+                )
+            }
         }
         if (gen != generation || !isLiveSessionActive()) {
             return abortedResult()
@@ -157,7 +214,7 @@ class LiveCameraStreamingController(
             return CameraStreamingResult(
                 ok = false,
                 enabled = false,
-                cameraHeld = false,
+                cameraHeld = camera.isSessionHeld,
                 message = "Failed to re-acquire the glasses camera stream.",
             )
         }
@@ -179,7 +236,7 @@ class LiveCameraStreamingController(
     }
 
     companion object {
-        const val START_TIMEOUT_MS = 4_000L
-        const val STOP_TIMEOUT_MS = 2_500L
+        const val START_TIMEOUT_MS = 8_000L
+        const val STOP_TIMEOUT_MS = 5_000L
     }
 }

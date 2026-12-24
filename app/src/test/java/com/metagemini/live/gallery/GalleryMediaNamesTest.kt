@@ -19,6 +19,7 @@ class GalleryMediaNamesTest {
         assertTrue(video.startsWith("VID_"))
         assertTrue(video.endsWith(".mp4"))
         assertEquals("IMG_20240101_000000_2.jpg", GalleryMediaNames.uniqueDisplayName("IMG_20240101_000000.jpg", 2))
+        assertEquals("VID_20240101_000000_1.mp4", GalleryMediaNames.uniqueDisplayName("VID_20240101_000000.mp4", 1))
     }
 
     @Test

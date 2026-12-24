@@ -177,6 +177,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         glassesManager.onLiveRecordingFrame = { frame ->
             galleryVideoRecorder.offerFrame(frame)
         }
+        glassesManager.onUnexpectedCameraLoss = {
+            viewModelScope.launch {
+                handleUnexpectedCameraLoss()
+            }
+        }
         cameraController = LiveCameraStreamingController(
             camera = object : GlassesCameraPort {
                 override val isStreaming: Boolean
@@ -455,25 +460,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             GeminiLiveProtocol.TOOL_START_VIDEO_RECORDING -> {
-                val result = startVideoRecordingInternal()
-                appendSystemNote(result.message)
-                geminiClient.sendToolResponse(
-                    callId = call.id,
-                    toolName = call.name,
-                    status = if (result.ok) "ok" else "error",
-                    message = result.message,
-                )
+                viewModelScope.launch {
+                    val result = startVideoRecordingInternal()
+                    appendSystemNote(result.message)
+                    geminiClient.sendToolResponse(
+                        callId = call.id,
+                        toolName = call.name,
+                        status = if (result.ok) "ok" else "error",
+                        message = result.message,
+                    )
+                }
             }
 
             GeminiLiveProtocol.TOOL_STOP_VIDEO_RECORDING -> {
-                val result = stopVideoRecordingInternal(RecordingFinalizeReason.USER_STOP)
-                appendSystemNote(result.message)
-                geminiClient.sendToolResponse(
-                    callId = call.id,
-                    toolName = call.name,
-                    status = if (result.ok) "ok" else "error",
-                    message = result.message,
-                )
+                viewModelScope.launch {
+                    val result = stopVideoRecordingInternal(RecordingFinalizeReason.USER_STOP)
+                    appendSystemNote(result.message)
+                    geminiClient.sendToolResponse(
+                        callId = call.id,
+                        toolName = call.name,
+                        status = if (result.ok) "ok" else "error",
+                        message = result.message,
+                    )
+                }
             }
 
             GeminiLiveProtocol.TOOL_STOP_LIVE_SESSION -> {
@@ -960,13 +969,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         LiveSessionService.stop(getApplication())
         invalidateHermesSession(cancelRemoteTask = true)
-        stopVideoRecordingInternal(RecordingFinalizeReason.STOP_LIVE_SESSION)
         voiceEngine.stop()
         geminiClient.disconnect()
+        glassesManager.liveRecordingEnabled = false
         viewModelScope.launch {
+            stopVideoRecordingInternal(RecordingFinalizeReason.STOP_LIVE_SESSION)
             cameraController.onStopLiveSession()
         }
-        glassesManager.liveRecordingEnabled = false
         glassesManager.stopStreaming()
         _uiState.update {
             it.copy(
@@ -1011,18 +1020,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startVideoRecordingFromUi() {
-        val result = startVideoRecordingInternal()
-        appendSystemNote(result.message)
-        if (!result.ok) {
-            _uiState.update { it.copy(bannerMessage = result.message) }
+        viewModelScope.launch {
+            val result = startVideoRecordingInternal()
+            appendSystemNote(result.message)
+            if (!result.ok) {
+                _uiState.update { it.copy(bannerMessage = result.message) }
+            }
         }
     }
 
     fun stopVideoRecordingFromUi() {
-        val result = stopVideoRecordingInternal(RecordingFinalizeReason.USER_STOP)
-        appendSystemNote(result.message)
-        if (!result.ok) {
-            _uiState.update { it.copy(bannerMessage = result.message) }
+        viewModelScope.launch {
+            val result = stopVideoRecordingInternal(RecordingFinalizeReason.USER_STOP)
+            appendSystemNote(result.message)
+            if (!result.ok) {
+                _uiState.update { it.copy(bannerMessage = result.message) }
+            }
         }
     }
 
@@ -1081,7 +1094,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         recordingTickerJob?.cancel()
         voiceEngine.release()
         geminiClient.release()
-        galleryVideoRecorder.release()
+        glassesManager.onUnexpectedCameraLoss = null
+        kotlinx.coroutines.runBlocking {
+            galleryVideoRecorder.release()
+        }
         glassesManager.release()
         bluetoothAudioRouter.stopVoiceRouting()
         mockController.disableMockMode()
@@ -1164,7 +1180,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return outcome
     }
 
-    private fun startVideoRecordingInternal(): com.metagemini.live.gallery.RecordingCommandResult {
+    private suspend fun startVideoRecordingInternal(): com.metagemini.live.gallery.RecordingCommandResult {
         val result = cameraController.startRecording()
         glassesManager.liveRecordingEnabled = galleryVideoRecorder.isRecording
         _uiState.update {
@@ -1179,20 +1195,47 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return result
     }
 
-    private fun stopVideoRecordingInternal(
+    private suspend fun stopVideoRecordingInternal(
         reason: RecordingFinalizeReason,
     ): com.metagemini.live.gallery.RecordingCommandResult {
         glassesManager.liveRecordingEnabled = false
         val result = if (reason == RecordingFinalizeReason.USER_STOP) {
             cameraController.stopRecording()
         } else {
-            galleryVideoRecorder.stop(reason)
+            cameraController.finalizeRecording(reason)
         }
         stopRecordingTicker()
         _uiState.update {
             it.copy(isVideoRecording = false, recordingElapsedMs = 0L)
         }
         return result
+    }
+
+    private suspend fun handleUnexpectedCameraLoss() {
+        if (!isGeminiLiveSessionActive()) return
+        if (_uiState.value.isCameraReleased && !galleryVideoRecorder.isRecording) return
+        glassesManager.liveRecordingEnabled = false
+        val recordingResult = if (galleryVideoRecorder.isRecording) {
+            cameraController.onUnexpectedCameraLoss()
+        } else {
+            null
+        }
+        stopRecordingTicker()
+        glassesManager.sendVideoToGeminiEnabled = false
+        _uiState.update {
+            it.copy(
+                isVideoToGeminiEnabled = false,
+                isCameraReleased = true,
+                isVideoRecording = false,
+                recordingElapsedMs = 0L,
+                bannerMessage = recordingResult?.message
+                    ?: "Glasses camera disconnected unexpectedly. Voice conversation stays active.",
+            )
+        }
+        appendSystemNote(
+            recordingResult?.message
+                ?: "Glasses camera disconnected unexpectedly. Voice conversation stays active.",
+        )
     }
 
     private fun startRecordingTicker() {

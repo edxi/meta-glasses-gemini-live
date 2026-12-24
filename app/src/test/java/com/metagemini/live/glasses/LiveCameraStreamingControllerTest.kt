@@ -3,6 +3,8 @@ package com.metagemini.live.glasses
 import com.metagemini.live.gallery.RecordingCommandResult
 import com.metagemini.live.gallery.RecordingFinalizeReason
 import com.metagemini.live.gallery.VideoRecordingStatus
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -46,6 +48,44 @@ class LiveCameraStreamingControllerTest {
     }
 
     @Test
+    fun `pause reports failure when camera release times out`() = runBlocking {
+        val camera = FakeCameraPort(streaming = true, stopSucceeds = false)
+        val controller = LiveCameraStreamingController(
+            camera = camera,
+            recording = FakeRecordingPort(),
+            isLiveSessionActive = { true },
+            canStartCamera = { true },
+        )
+        val paused = controller.setVideoStreaming(false)
+        assertFalse(paused.ok)
+        assertTrue(paused.cameraHeld)
+        assertTrue(paused.message.contains("timed out"))
+        assertTrue(controller.cameraReleasedForNativeCapture)
+    }
+
+    @Test
+    fun `startRecording is rejected while camera pause is in flight`() = runBlocking {
+        val camera = FakeCameraPort(streaming = true, stopDelayMs = 150L)
+        val recording = FakeRecordingPort()
+        val controller = LiveCameraStreamingController(
+            camera = camera,
+            recording = recording,
+            isLiveSessionActive = { true },
+            canStartCamera = { true },
+        )
+        val pauseJob = launch { controller.setVideoStreaming(false) }
+        delay(30L)
+        val rejected = controller.startRecording()
+        pauseJob.join()
+        assertFalse(rejected.ok)
+        assertTrue(
+            rejected.message.contains("in progress") ||
+                rejected.message.contains("set_video_streaming") ||
+                rejected.message.contains("paused"),
+        )
+    }
+
+    @Test
     fun `stopLiveSession finalizes recording and ignores in-flight resume`() = runBlocking {
         val camera = FakeCameraPort(streaming = true)
         val recording = FakeRecordingPort()
@@ -85,11 +125,29 @@ class LiveCameraStreamingControllerTest {
         assertTrue(resumed.message.contains("Failed to re-acquire"))
         assertTrue(controller.cameraReleasedForNativeCapture)
     }
+
+    @Test
+    fun `unexpected camera loss finalizes recording`() = runBlocking {
+        val recording = FakeRecordingPort().apply { recording = true }
+        val controller = LiveCameraStreamingController(
+            camera = FakeCameraPort(streaming = true),
+            recording = recording,
+            isLiveSessionActive = { true },
+            canStartCamera = { true },
+        )
+        val result = controller.onUnexpectedCameraLoss()
+        assertEquals(RecordingFinalizeReason.ERROR, recording.lastStopReason)
+        assertFalse(recording.recording)
+        assertTrue(result.ok)
+        assertTrue(controller.cameraReleasedForNativeCapture)
+    }
 }
 
 private class FakeCameraPort(
     streaming: Boolean,
     private val startSucceeds: Boolean = true,
+    private val stopSucceeds: Boolean = true,
+    private val stopDelayMs: Long = 0L,
 ) : GlassesCameraPort {
     override var isStreaming: Boolean = streaming
         private set
@@ -107,13 +165,18 @@ private class FakeCameraPort(
 
     override fun stopStreaming() {
         stopCount++
-        held = false
-        isStreaming = false
+        if (stopSucceeds) {
+            held = false
+            isStreaming = false
+        }
     }
 
     override suspend fun awaitStreaming(timeoutMs: Long): Boolean = isStreaming
 
-    override suspend fun awaitStopped(timeoutMs: Long): Boolean = !isStreaming && !held
+    override suspend fun awaitStopped(timeoutMs: Long): Boolean {
+        if (stopDelayMs > 0L) delay(stopDelayMs)
+        return stopSucceeds && !isStreaming && !held
+    }
 }
 
 private class FakeRecordingPort : VideoRecordingPort {
@@ -123,7 +186,7 @@ private class FakeRecordingPort : VideoRecordingPort {
     override val isRecording: Boolean
         get() = recording
 
-    override fun start(cameraAvailable: Boolean, liveSessionActive: Boolean): RecordingCommandResult {
+    override suspend fun start(cameraAvailable: Boolean, liveSessionActive: Boolean): RecordingCommandResult {
         if (!liveSessionActive || !cameraAvailable) {
             return RecordingCommandResult(
                 ok = false,
@@ -143,7 +206,7 @@ private class FakeRecordingPort : VideoRecordingPort {
         )
     }
 
-    override fun stop(reason: RecordingFinalizeReason): RecordingCommandResult {
+    override suspend fun stop(reason: RecordingFinalizeReason): RecordingCommandResult {
         lastStopReason = reason
         val wasRecording = recording
         recording = false

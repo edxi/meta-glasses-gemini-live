@@ -141,8 +141,14 @@ private class MediaStorePendingItem(
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.IS_PENDING, 0)
         }
-        resolver.update(uri, values, null, null)
-        closed = true
+        val updated = resolver.update(uri, values, null, null)
+        try {
+            MediaStorePublish.requireSingleUpdate(updated)
+            closed = true
+        } catch (t: Throwable) {
+            abort()
+            throw t
+        }
     }
 
     override fun abort() {

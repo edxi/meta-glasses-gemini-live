@@ -1,17 +1,22 @@
 package com.metagemini.live.gallery
 
 /**
- * Converts Annex-B access units into length-prefixed NAL samples for MediaMuxer MP4 tracks.
- * Parameter-set NALs can be stripped because they belong in the track CSD.
+ * Prepares Annex-B access units for Android MediaMuxer.
+ *
+ * MPEG4Writer expects AVC/HEVC samples to keep Annex-B start codes. Parameter sets belong
+ * in the track CSD, so they can be stripped from media samples.
  */
 object AnnexBSampleConverter {
 
-    fun toLengthPrefixed(
+    private val START_CODE = byteArrayOf(0, 0, 0, 1)
+
+    fun toMuxerAnnexBSample(
         annexB: ByteArray,
         dropParameterSets: Boolean = false,
         isHevc: Boolean = false,
     ): ByteArray {
-        val nals = splitNals(annexB)
+        val normalized = if (looksLikeAnnexB(annexB)) annexB else annexB
+        val nals = splitNals(normalized)
         if (nals.isEmpty()) return annexB
         val kept = if (!dropParameterSets) {
             nals
@@ -19,16 +24,14 @@ object AnnexBSampleConverter {
             nals.filterNot { nal -> isParameterSet(nal, isHevc) }
         }
         if (kept.isEmpty()) return ByteArray(0)
-        val total = kept.sumOf { 4 + it.size }
+        val total = kept.sumOf { START_CODE.size + it.size }
         val out = ByteArray(total)
         var offset = 0
         for (nal in kept) {
-            out[offset] = ((nal.size ushr 24) and 0xFF).toByte()
-            out[offset + 1] = ((nal.size ushr 16) and 0xFF).toByte()
-            out[offset + 2] = ((nal.size ushr 8) and 0xFF).toByte()
-            out[offset + 3] = (nal.size and 0xFF).toByte()
-            System.arraycopy(nal, 0, out, offset + 4, nal.size)
-            offset += 4 + nal.size
+            System.arraycopy(START_CODE, 0, out, offset, START_CODE.size)
+            offset += START_CODE.size
+            System.arraycopy(nal, 0, out, offset, nal.size)
+            offset += nal.size
         }
         return out
     }
@@ -95,11 +98,6 @@ object AnnexBSampleConverter {
     }
 
     private fun nalEndBeforeStartCode(data: ByteArray, nextNalStart: Int): Int {
-        var end = nextNalStart
-        while (end > 0 && data[end - 1] == 0.toByte()) {
-            end--
-        }
-        // nextNalStart already skipped the start code; walk back over 00 00 01 or 00 00 00 01
         val startCodeBegin = when {
             nextNalStart >= 4 &&
                 data[nextNalStart - 4] == 0.toByte() &&
