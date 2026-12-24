@@ -7,6 +7,7 @@ import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.meta.wearable.dat.camera.types.VideoQuality
+import com.meta.wearable.dat.core.types.PermissionError
 import com.meta.wearable.dat.core.types.RegistrationState
 import com.meta.wearable.dat.mockdevice.api.camera.CameraFacing
 import com.metagemini.live.audio.AudioRouteState
@@ -30,8 +31,11 @@ import com.metagemini.live.gallery.RecordingAudioMode
 import com.metagemini.live.gallery.RecordingFinalizeReason
 import com.metagemini.live.glasses.CapturedGlassesPhoto
 import com.metagemini.live.glasses.CompressedHevcFrame
+import com.metagemini.live.glasses.CameraPermissionState
+import com.metagemini.live.glasses.DatSessionExitRegistry
 import com.metagemini.live.glasses.GlassesCameraPort
 import com.metagemini.live.glasses.GlassesSessionManager
+import com.metagemini.live.glasses.SessionExitTeardown
 import com.metagemini.live.glasses.GlassesSessionMode
 import com.metagemini.live.glasses.GlassesStreamSnapshot
 import com.metagemini.live.glasses.HevcParameterSetCollector
@@ -130,6 +134,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private lateinit var galleryVideoRecorder: GalleryVideoRecorder
     private lateinit var cameraController: LiveCameraStreamingController
     private var recordingTickerJob: Job? = null
+    private val exitTeardown = SessionExitTeardown()
+    private val exitTeardownHandler: (String) -> Unit = { reason ->
+        teardownForProcessExit(reason)
+    }
 
     private val _uiState = MutableStateFlow(
         LiveUiState(
@@ -166,6 +174,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
 
         glassesManager = GlassesSessionManager(
+            context = application,
             onGeminiFrameJpeg = { jpegBytes ->
                 if (geminiClient.isReady) {
                     geminiClient.sendVideoFrameJpeg(jpegBytes)
@@ -218,6 +227,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         applyConfigToManagers(_uiState.value.config)
         wireMetaVoiceInvocations()
         observeFlows()
+        DatSessionExitRegistry.register(exitTeardownHandler)
     }
 
     private fun wireMetaVoiceInvocations() {
@@ -659,6 +669,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun onDatCameraPermissionRequestFailed(error: PermissionError) {
+        glassesManager.onPermissionRequestFailed(error)
+    }
+
     fun enableMockModeWithPhoneCamera(facing: CameraFacing = CameraFacing.BACK) {
         glassesManager.stopStreaming()
         mockController.enableMockRayBanWithPhoneCamera(facing)
@@ -762,7 +776,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val isRegistered = state.glasses.registrationState == RegistrationState.REGISTERED ||
             state.mockDevice.isPaired
         if (isRegistered) {
-            glassesManager.startStreaming()
+            viewModelScope.launch {
+                prepareCameraPermissionForStart("meeting-preview")
+                glassesManager.startStreaming()
+            }
         } else {
             _uiState.update {
                 it.copy(bannerMessage = "Register glasses or enable Mock Mode before Meeting Preview.")
@@ -923,7 +940,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val isRegistered = state.glasses.registrationState == RegistrationState.REGISTERED ||
             state.mockDevice.isPaired
         if (isRegistered) {
-            glassesManager.startStreaming()
+            viewModelScope.launch {
+                prepareCameraPermissionForStart("go-live")
+                glassesManager.startStreaming()
+            }
         } else {
             appendSystemNote("Meta glasses not registered yet — starting voice-only Gemini session. Open Glasses menu to connect or enable Mock Mode.")
         }
@@ -1060,11 +1080,53 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         glassesManager.clearError()
     }
 
+    fun onAppForegrounded() {
+        val registered = _uiState.value.glasses.registrationState == RegistrationState.REGISTERED ||
+            _uiState.value.mockDevice.isPaired
+        if (registered) {
+            Log.i(TAG, "App returned to foreground; refreshing glasses camera permission")
+            glassesManager.refreshCameraPermission(reason = "foreground")
+        }
+    }
+
+    fun teardownForProcessExit(reason: String) {
+        val ran = exitTeardown.run {
+            Log.i(TAG, "Exit teardown starting ($reason)")
+            stopUsbStream()
+            hevcPreviewDecoder.stop()
+            glassesManager.liveRecordingEnabled = false
+            glassesManager.stopStreaming()
+            LiveSessionService.stop(getApplication())
+            if (::voiceEngine.isInitialized) {
+                voiceEngine.stop()
+            }
+            if (::geminiClient.isInitialized) {
+                geminiClient.disconnect()
+            }
+            bluetoothAudioRouter.stopVoiceRouting()
+            Log.i(TAG, "Exit teardown finished ($reason)")
+        }
+        if (!ran) {
+            Log.i(TAG, "Exit teardown already in progress; ignoring duplicate ($reason)")
+        }
+    }
+
+    private suspend fun prepareCameraPermissionForStart(reason: String) {
+        glassesManager.ensureCameraPermissionChecked(reason)
+        val permission = glassesManager.snapshot.value.cameraPermissionState
+        if (permission == CameraPermissionState.DENIED) {
+            val message = "Glasses camera permission is not granted. Open the Glasses menu and tap Request Glasses Camera Permission."
+            _uiState.update { it.copy(bannerMessage = message) }
+            appendSystemNote(message)
+        } else if (permission == CameraPermissionState.UNKNOWN) {
+            Log.w(TAG, "Camera permission still UNKNOWN before $reason; starting stream without treating it as denied")
+        }
+    }
+
     override fun onCleared() {
         super.onCleared()
-        stopUsbStream()
-        hevcPreviewDecoder.stop()
-        LiveSessionService.stop(getApplication())
+        DatSessionExitRegistry.unregister(exitTeardownHandler)
+        teardownForProcessExit("viewmodel-cleared")
         VoiceInvocationCoordinator.onLaunchAppRequested = null
         handsFreeTrigger.release()
         invalidateHermesSession(cancelRemoteTask = false)
@@ -1077,7 +1139,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             galleryVideoRecorder.release()
         }
         glassesManager.release()
-        bluetoothAudioRouter.stopVoiceRouting()
         mockController.disableMockMode()
     }
 

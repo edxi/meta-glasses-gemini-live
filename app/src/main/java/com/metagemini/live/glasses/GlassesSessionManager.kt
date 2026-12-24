@@ -1,6 +1,7 @@
 package com.metagemini.live.glasses
 
 import android.app.Activity
+import android.content.Context
 import android.graphics.Bitmap
 import android.util.Log
 import com.meta.wearable.dat.camera.Camera
@@ -14,19 +15,26 @@ import com.meta.wearable.dat.core.Wearables
 import com.meta.wearable.dat.core.selectors.AutoDeviceSelector
 import com.meta.wearable.dat.core.session.DeviceSession
 import com.meta.wearable.dat.core.session.DeviceSessionState
+import com.meta.wearable.dat.core.types.DeviceIdentifier
+import com.meta.wearable.dat.core.types.LinkState
 import com.meta.wearable.dat.core.types.Permission
+import com.meta.wearable.dat.core.types.PermissionError
 import com.meta.wearable.dat.core.types.PermissionStatus
 import com.meta.wearable.dat.core.types.RegistrationState
+import com.metagemini.live.voice.VoiceInvocationCoordinator
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -49,7 +57,7 @@ data class CompressedHevcFrame(
 data class GlassesStreamSnapshot(
     val registrationState: RegistrationState = RegistrationState.UNAVAILABLE,
     val connectedDeviceCount: Int = 0,
-    val cameraPermissionGranted: Boolean = false,
+    val cameraPermissionState: CameraPermissionState = CameraPermissionState.UNKNOWN,
     val sessionState: DeviceSessionState = DeviceSessionState.IDLE,
     val streamState: StreamState = StreamState.STOPPED,
     val frameWidth: Int = 0,
@@ -60,6 +68,9 @@ data class GlassesStreamSnapshot(
 ) {
     val isStreaming: Boolean
         get() = streamState == StreamState.STREAMING || streamState == StreamState.STARTED
+
+    val cameraPermissionGranted: Boolean
+        get() = cameraPermissionState.isGranted
 }
 
 /**
@@ -72,10 +83,12 @@ data class GlassesStreamSnapshot(
  * - Single-pass YUV -> high-quality JPEG encoding (zero double-JPEG loss) for Gemini Live
  */
 class GlassesSessionManager(
+    context: Context,
     private val onGeminiFrameJpeg: (ByteArray) -> Unit,
     private val onCompressedHevcFrame: (CompressedHevcFrame) -> Unit = {},
     private val onMeetingYuvFrame: (ByteArray, Int, Int, Long) -> Unit = { _, _, _, _ -> },
 ) {
+    private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     private val _snapshot = MutableStateFlow(GlassesStreamSnapshot())
@@ -141,31 +154,94 @@ class GlassesSessionManager(
     private val cameraLossGuard = UnexpectedCameraLossGuard()
     private val liveFrameCache = LiveFrameCache()
     private val goLiveHevcDecoder = GoLiveHevcDecoder()
+    private val permissionController = CameraPermissionRefreshController()
+    private val streamRecovery = DatStreamRecoveryController()
+    private val permissionMutex = Mutex()
+    private val stopLock = Any()
+    private var wearablesJobs: MutableList<Job> = mutableListOf()
+    private val metadataJobs = mutableMapOf<DeviceIdentifier, Job>()
+    private var lastDeviceCount = 0
+    private var lastAnyLinkConnected = false
+    private var recoveryJob: Job? = null
+
+    @Volatile
+    private var recoveringStream: Boolean = false
 
     val isCameraHeld: Boolean
         get() = session != null || camera != null
 
     init {
-        scope.launch {
+        observeWearables()
+    }
+
+    private fun observeWearables() {
+        wearablesJobs.forEach { it.cancel() }
+        wearablesJobs.clear()
+        metadataJobs.values.forEach { it.cancel() }
+        metadataJobs.clear()
+        lastAnyLinkConnected = false
+
+        wearablesJobs += scope.launch {
             Wearables.registrationState.collect { regState ->
                 _snapshot.value = _snapshot.value.copy(registrationState = regState)
                 if (regState == RegistrationState.REGISTERED) {
-                    refreshCameraPermissionStatus()
+                    refreshCameraPermission(reason = "registered")
                 }
             }
         }
-        scope.launch {
+        wearablesJobs += scope.launch {
             Wearables.devices.collect { devices ->
-                _snapshot.value = _snapshot.value.copy(connectedDeviceCount = devices.size)
+                val previousCount = lastDeviceCount
+                val newCount = devices.size
+                lastDeviceCount = newCount
+                _snapshot.value = _snapshot.value.copy(connectedDeviceCount = newCount)
+                val registered = _snapshot.value.registrationState == RegistrationState.REGISTERED
+                if (permissionController.shouldRefreshWhenDevicesAppear(previousCount, newCount, registered)) {
+                    Log.i(TAG, "Wearables.devices became non-empty ($newCount); refreshing camera permission")
+                    refreshCameraPermission(reason = "devices-connected")
+                }
+                syncDeviceLinkCollectors(devices)
             }
         }
-        scope.launch {
+        wearablesJobs += scope.launch {
             Wearables.registrationErrorStream.collect { error ->
                 Log.e(TAG, "Meta AI registration error: ${error.description}")
                 _snapshot.value = _snapshot.value.copy(
                     lastError = "Registration error: ${error.description}",
                 )
             }
+        }
+    }
+
+    private fun syncDeviceLinkCollectors(devices: Set<DeviceIdentifier>) {
+        val stale = metadataJobs.keys - devices
+        stale.forEach { id ->
+            metadataJobs.remove(id)?.cancel()
+        }
+        devices.forEach { id ->
+            if (metadataJobs.containsKey(id)) return@forEach
+            val metadata = Wearables.devicesMetadata[id] ?: return@forEach
+            metadataJobs[id] = scope.launch {
+                metadata.collect {
+                    val anyConnected = Wearables.devicesMetadata.values.any { flow ->
+                        flow.value.linkState == LinkState.CONNECTED
+                    }
+                    val registered = _snapshot.value.registrationState == RegistrationState.REGISTERED
+                    if (permissionController.shouldRefreshWhenLinkBecomesReady(
+                            previouslyConnected = lastAnyLinkConnected,
+                            nowConnected = anyConnected,
+                            registered = registered,
+                        )
+                    ) {
+                        Log.i(TAG, "Glasses link became CONNECTED; refreshing camera permission")
+                        refreshCameraPermission(reason = "device-link-ready")
+                    }
+                    lastAnyLinkConnected = anyConnected
+                }
+            }
+        }
+        if (devices.isEmpty()) {
+            lastAnyLinkConnected = false
         }
     }
 
@@ -180,27 +256,128 @@ class GlassesSessionManager(
     }
 
     fun refreshCameraPermissionStatus() {
+        refreshCameraPermission(reason = "legacy-refresh")
+    }
+
+    fun refreshCameraPermission(reason: String, preGoLive: Boolean = false) {
         scope.launch {
-            Wearables.checkPermissionStatus(Permission.CAMERA)
-                .onSuccess { status ->
-                    _snapshot.value = _snapshot.value.copy(
-                        cameraPermissionGranted = status == PermissionStatus.Granted,
-                    )
-                }
-                .onFailure { error, _ ->
-                    Log.w(TAG, "checkPermissionStatus failed: ${error.description}")
-                }
+            refreshCameraPermissionInternal(reason = reason, preGoLive = preGoLive)
         }
     }
 
+    suspend fun ensureCameraPermissionChecked(reason: String) {
+        if (!permissionController.shouldRefreshBeforeGoLive()) {
+            Log.i(TAG, "Camera permission already GRANTED before $reason")
+            return
+        }
+        Log.i(TAG, "Camera permission is ${permissionController.state} before $reason; re-checking")
+        refreshCameraPermissionInternal(reason = reason, preGoLive = true)
+    }
+
+    private suspend fun refreshCameraPermissionInternal(reason: String, preGoLive: Boolean) {
+        permissionMutex.withLock {
+            if (!permissionController.beginRefresh()) {
+                Log.i(TAG, "Camera permission refresh already in flight; queued ($reason)")
+                return
+            }
+            try {
+                do {
+                    runPermissionAttempts(reason = reason, preGoLive = preGoLive)
+                } while (permissionController.finishRefresh() && permissionController.beginRefresh())
+            } catch (t: Throwable) {
+                permissionController.finishRefresh()
+                Log.w(TAG, "Camera permission refresh crashed ($reason): ${t.message}")
+            }
+        }
+    }
+
+    private suspend fun runPermissionAttempts(reason: String, preGoLive: Boolean) {
+        var attemptIndex = 0
+        while (true) {
+            Log.i(
+                TAG,
+                "Checking glasses camera permission reason=$reason attempt=${attemptIndex + 1} state=${permissionController.state}",
+            )
+            var retryDelayMs: Long? = null
+            Wearables.checkPermissionStatus(Permission.CAMERA)
+                .onSuccess { status ->
+                    val next = if (status == PermissionStatus.Granted) {
+                        permissionController.applyGranted()
+                    } else {
+                        permissionController.applyDenied()
+                    }
+                    publishPermissionState(next)
+                    Log.i(TAG, "Camera permission check succeeded: $status -> $next")
+                }
+                .onFailure { error, _ ->
+                    val transient = DatErrorClassifier.isTransientPermissionFailure(
+                        errorName = error.name,
+                        description = error.description,
+                    )
+                    val next = if (transient) {
+                        permissionController.applyTransientFailure()
+                    } else {
+                        permissionController.applyNonTransientFailure()
+                    }
+                    publishPermissionState(next)
+                    val devicesPresent = _snapshot.value.connectedDeviceCount > 0
+                    val shouldRetry = permissionController.shouldRetry(
+                        transientFailure = transient,
+                        devicesPresent = devicesPresent,
+                        preGoLive = preGoLive,
+                        attemptIndex = attemptIndex,
+                    )
+                    Log.w(
+                        TAG,
+                        "checkPermissionStatus failed: ${error.name} ${error.description} transient=$transient state=$next retry=$shouldRetry",
+                    )
+                    if (shouldRetry) {
+                        retryDelayMs = permissionController.retryDelayMs(attemptIndex)
+                    }
+                }
+            val delayMs = retryDelayMs ?: break
+            Log.i(TAG, "Retrying camera permission check in ${delayMs}ms")
+            delay(delayMs)
+            attemptIndex += 1
+        }
+    }
+
+    private fun publishPermissionState(state: CameraPermissionState) {
+        _snapshot.value = _snapshot.value.copy(cameraPermissionState = state)
+    }
+
     fun onPermissionResult(granted: Boolean, errorMessage: String? = null) {
+        val next = permissionController.applyRequestResult(granted)
         _snapshot.value = _snapshot.value.copy(
-            cameraPermissionGranted = granted,
+            cameraPermissionState = next,
             lastError = errorMessage,
         )
+        Log.i(TAG, "DAT camera permission request result granted=$granted -> $next")
+    }
+
+    fun onPermissionRequestFailed(error: PermissionError) {
+        val transient = DatErrorClassifier.isTransientPermissionFailure(error.name, error.description)
+        val next = if (transient) {
+            permissionController.applyTransientFailure()
+        } else {
+            permissionController.applyNonTransientFailure()
+        }
+        _snapshot.value = _snapshot.value.copy(
+            cameraPermissionState = next,
+            lastError = "DAT camera permission error: ${error.description}",
+        )
+        Log.w(TAG, "DAT camera permission request failed: ${error.name} ${error.description} -> $next")
+        if (transient) {
+            refreshCameraPermission(reason = "permission-request-transient")
+        }
     }
 
     fun startStreaming() {
+        streamRecovery.resetForNewStart()
+        startStreamingInternal()
+    }
+
+    private fun startStreamingInternal() {
         if (session != null) {
             Log.d(TAG, "Session already active; ignoring duplicate startStreaming")
             return
@@ -222,12 +399,87 @@ class GlassesSessionManager(
             },
             onFailure = { error, _ ->
                 Log.e(TAG, "createSession failed: ${error.description}")
-                _snapshot.value = _snapshot.value.copy(
-                    sessionState = DeviceSessionState.STOPPED,
-                    lastError = "Glasses session failed: ${error.description}",
-                )
+                if (!handleStuckGlassesServiceFailure(error.name, error.description, "createSession")) {
+                    _snapshot.value = _snapshot.value.copy(
+                        sessionState = DeviceSessionState.STOPPED,
+                        lastError = "Glasses session failed: ${error.description}",
+                    )
+                }
             },
         )
+    }
+
+    private fun handleStuckGlassesServiceFailure(
+        errorName: String?,
+        description: String?,
+        source: String,
+    ): Boolean {
+        if (intentionalStop && !recoveringStream) return false
+        if (!DatErrorClassifier.isStuckGlassesDatService(errorName, description)) {
+            return false
+        }
+        val action = streamRecovery.onStartFailure(errorName, description)
+        Log.w(TAG, "Stuck glasses DAT service from $source: $errorName $description -> $action")
+        when (action) {
+            DatStreamRecoveryAction.PassThrough -> return false
+            is DatStreamRecoveryAction.Retry -> {
+                recoveringStream = true
+                stopStreamingInternal(preserveRecovery = true)
+                recoveryJob?.cancel()
+                recoveryJob = scope.launch {
+                    Log.i(TAG, "Retrying glasses stream after ${action.delayMs}ms (retry ${action.attempt})")
+                    delay(action.delayMs)
+                    recoveringStream = false
+                    startStreamingInternal()
+                }
+            }
+            DatStreamRecoveryAction.RecoverSdk -> {
+                recoveringStream = true
+                stopStreamingInternal(preserveRecovery = true)
+                recoveryJob?.cancel()
+                recoveryJob = scope.launch {
+                    val recovered = recoverWearablesSdk()
+                    Log.i(TAG, "Phone-side Wearables SDK recovery finished success=$recovered")
+                    delay(500L)
+                    recoveringStream = false
+                    startStreamingInternal()
+                }
+            }
+            DatStreamRecoveryAction.Stuck -> {
+                recoveringStream = false
+                val message = DatErrorClassifier.stuckGlassesServiceMessage()
+                Log.e(TAG, message)
+                _snapshot.value = _snapshot.value.copy(
+                    sessionState = DeviceSessionState.STOPPED,
+                    lastError = message,
+                )
+            }
+        }
+        return true
+    }
+
+    private fun recoverWearablesSdk(): Boolean {
+        Log.w(TAG, "Attempting Wearables.reset() + Wearables.initialize() after DWA_UNAVAILABLE/SERVICE_NOT_FOUND")
+        return runCatching {
+            Wearables.reset()
+            var initialized = false
+            Wearables.initialize(appContext)
+                .onSuccess {
+                    initialized = true
+                    Log.i(TAG, "Wearables.initialize succeeded after reset")
+                }
+                .onFailure { error, _ ->
+                    Log.e(TAG, "Wearables.initialize failed after reset: ${error.description}")
+                }
+            if (initialized) {
+                observeWearables()
+                VoiceInvocationCoordinator.close()
+                VoiceInvocationCoordinator.ensureStreamStarted()
+            }
+            initialized
+        }.onFailure { err ->
+            Log.e(TAG, "Wearables SDK recovery failed: ${err.message}")
+        }.getOrDefault(false)
     }
 
     private fun observeSession(activeSession: DeviceSession) {
@@ -236,10 +488,12 @@ class GlassesSessionManager(
 
         sessionJobs += scope.launch {
             activeSession.errors.collect { error ->
-                Log.e(TAG, "DeviceSession error: ${error.description}")
-                _snapshot.value = _snapshot.value.copy(
-                    lastError = "Glasses error: ${error.description}",
-                )
+                Log.e(TAG, "DeviceSession error: ${error.name} ${error.description}")
+                if (!handleStuckGlassesServiceFailure(error.name, error.description, "DeviceSession")) {
+                    _snapshot.value = _snapshot.value.copy(
+                        lastError = "Glasses error: ${error.description}",
+                    )
+                }
             }
         }
 
@@ -282,16 +536,20 @@ class GlassesSessionManager(
                 observeCameraStream(addedCamera)
                 addedCamera.stream.start().onFailure { error, _ ->
                     Log.e(TAG, "stream.start() failed: ${error.description}")
-                    _snapshot.value = _snapshot.value.copy(
-                        lastError = "Camera stream failed: ${error.description}",
-                    )
+                    if (!handleStuckGlassesServiceFailure(error.toString(), error.description, "stream.start")) {
+                        _snapshot.value = _snapshot.value.copy(
+                            lastError = "Camera stream failed: ${error.description}",
+                        )
+                    }
                 }
             },
             onFailure = { error, _ ->
                 Log.e(TAG, "addCamera failed: ${error.description}")
-                _snapshot.value = _snapshot.value.copy(
-                    lastError = "Attach camera failed: ${error.description}",
-                )
+                if (!handleStuckGlassesServiceFailure(error.toString(), error.description, "addCamera")) {
+                    _snapshot.value = _snapshot.value.copy(
+                        lastError = "Attach camera failed: ${error.description}",
+                    )
+                }
             },
         )
     }
@@ -306,7 +564,10 @@ class GlassesSessionManager(
                 _snapshot.value = _snapshot.value.copy(streamState = state)
                 when (state) {
                     StreamState.STARTING -> cameraLossGuard.onStreamStarting()
-                    StreamState.STREAMING, StreamState.STARTED -> cameraLossGuard.onStreamStreaming()
+                    StreamState.STREAMING, StreamState.STARTED -> {
+                        cameraLossGuard.onStreamStreaming()
+                        streamRecovery.resetForNewStart()
+                    }
                     StreamState.STOPPED -> {
                         if (sessionMode == GlassesSessionMode.GEMINI_LIVE &&
                             cameraLossGuard.shouldReportUnexpectedStreamStop(intentionalStop)
@@ -325,9 +586,11 @@ class GlassesSessionManager(
         streamJobs += scope.launch {
             activeCamera.stream.errorStream.collect { error ->
                 Log.e(TAG, "Camera stream error: ${error.description}")
-                _snapshot.value = _snapshot.value.copy(
-                    lastError = "Stream error: ${error.description}",
-                )
+                if (!handleStuckGlassesServiceFailure(error.toString(), error.description, "stream.error")) {
+                    _snapshot.value = _snapshot.value.copy(
+                        lastError = "Stream error: ${error.description}",
+                    )
+                }
             }
         }
 
@@ -714,32 +977,58 @@ class GlassesSessionManager(
     }
 
     fun stopStreaming() {
-        intentionalStop = true
-        val activeCamera = camera
-        val activeSession = session
-        camera = null
-        session = null
+        stopStreamingInternal(preserveRecovery = false)
+    }
 
-        streamJobs.forEach { it.cancel() }
-        streamJobs.clear()
-        sessionJobs.forEach { it.cancel() }
-        sessionJobs.clear()
+    private fun stopStreamingInternal(preserveRecovery: Boolean) {
+        synchronized(stopLock) {
+            if (!preserveRecovery) {
+                recoveryJob?.cancel()
+                recoveryJob = null
+                recoveringStream = false
+            }
+            intentionalStop = true
+            val activeCamera = camera
+            val activeSession = session
+            if (activeCamera == null && activeSession == null && stoppingSession == null) {
+                Log.i(TAG, "stopStreaming ignored; DAT session already idle")
+                _snapshot.value = _snapshot.value.copy(
+                    sessionState = DeviceSessionState.STOPPED,
+                    streamState = StreamState.STOPPED,
+                    measuredFps = 0f,
+                    lastSentFrameKb = 0,
+                )
+                return
+            }
+            camera = null
+            session = null
 
-        stoppingSession = activeSession
-        runCatching { activeCamera?.stop() }
-        runCatching { activeSession?.stop() }
+            streamJobs.forEach { it.cancel() }
+            streamJobs.clear()
+            sessionJobs.forEach { it.cancel() }
+            sessionJobs.clear()
 
-        fpsWindowStartMs = 0L
-        fpsFrameCount = 0
-        goLiveHevcDecoder.reset()
-        liveFrameCache.clear()
-        _previewBitmap.value = null
-        _snapshot.value = _snapshot.value.copy(
-            sessionState = DeviceSessionState.STOPPED,
-            streamState = StreamState.STOPPED,
-            measuredFps = 0f,
-            lastSentFrameKb = 0,
-        )
+            if (activeSession != null) {
+                stoppingSession = activeSession
+            }
+            runCatching { activeCamera?.stop() }
+                .onFailure { err -> Log.w(TAG, "camera.stop failed during teardown: ${err.message}") }
+            runCatching { activeSession?.stop() }
+                .onFailure { err -> Log.w(TAG, "session.stop failed during teardown: ${err.message}") }
+
+            fpsWindowStartMs = 0L
+            fpsFrameCount = 0
+            goLiveHevcDecoder.reset()
+            liveFrameCache.clear()
+            _previewBitmap.value = null
+            _snapshot.value = _snapshot.value.copy(
+                sessionState = DeviceSessionState.STOPPED,
+                streamState = StreamState.STOPPED,
+                measuredFps = 0f,
+                lastSentFrameKb = 0,
+            )
+            Log.i(TAG, "stopStreaming completed camera=${activeCamera != null} session=${activeSession != null}")
+        }
     }
 
     private fun clearSessionReferences(stoppedSession: DeviceSession) {
@@ -761,6 +1050,10 @@ class GlassesSessionManager(
 
     fun release() {
         stopStreaming()
+        wearablesJobs.forEach { it.cancel() }
+        wearablesJobs.clear()
+        metadataJobs.values.forEach { it.cancel() }
+        metadataJobs.clear()
         goLiveHevcDecoder.reset()
         scope.cancel()
     }
